@@ -58,4 +58,4 @@ not yet tested on real DWD reception. Still open from phase 2: automatic slant, 
 
 ## Release
 - Tag push triggers CI (`.github/workflows/build-apk.yml`), tags `v1.0.N` annotated, message =
-  release text. Last: v1.0.12.
+  release text. Last: v1.0.13.

@@ -101,6 +101,9 @@ jobs:
         id: tag_msg
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: |
+          # actions/checkout fetches the tag as a lightweight ref (no message), so %(contents)
+          # would give the commit message. Fetch the annotated tag object itself first.
+          git fetch --force --no-tags origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
           MSG=$(git tag -l --format='%(contents)' "${{ github.ref_name }}")
           echo "message<<EOF" >> $GITHUB_OUTPUT
           echo "$MSG" >> $GITHUB_OUTPUT
