@@ -22,6 +22,7 @@
 #include "GlWaterfall.h"
 #include "CwDecoder.h"
 #include "RttyDecoder.h"
+#include "WefaxDecoder.h"
 
 #define LOG_TAG "BelkaRx-Native"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -47,6 +48,7 @@ bool rttyDecoderEnabled = false; // decode RTTY centered on the adjustable marke
 float rttyBaud = 50.0f;
 float rttyShiftHz = 450.0f;
 bool rttyInvert = false;
+bool wefaxDecoderEnabled = false; // WEFAX image decoder centered on the adjustable marker frequency
 int overlayBottomInset = 0;      // pixels at the bottom covered by the decoder strip
 double adjustableMarkerFrequencyHz = 0.0;
 int demodMode = 0;  // 0=AM, 1=USB, 2=LSB
@@ -97,6 +99,8 @@ static std::shared_ptr<WaterfallRing> loadRing() {
 static CwDecoder g_cwDecoder;
 // RTTY decoder: same threading as the CW decoder.
 static RttyDecoder g_rttyDecoder;
+// WEFAX decoder: fed on the audio thread; the image is polled from the UI thread.
+static WefaxDecoder g_wefaxDecoder;
 
 // Smoothed power per FFT bin (natural FFT order), used to snap the marker onto a nearby signal.
 static std::mutex g_snapMutex;
@@ -129,11 +133,17 @@ struct RenderConfigSnapshot {
     float rttyBaud;
     float rttyShiftHz;
     bool rttyInvert;
+    bool wefaxEnabled;
 };
 
-// A decoder (CW or RTTY) is on: zoom uses the narrow window around the marker.
+// A decoder (CW, RTTY or WEFAX) is on: zoom uses the narrow window around the marker.
 bool decoderZoom(const RenderConfigSnapshot& config) {
-    return config.cwEnabled || config.rttyEnabled;
+    return config.cwEnabled || config.rttyEnabled || config.wefaxEnabled;
+}
+
+// Same, from the globals (caller holds g_mutex).
+bool anyDecoderEnabledLocked() {
+    return cwDecoderEnabled || rttyDecoderEnabled || wefaxDecoderEnabled;
 }
 
 int getWaterfallRows(int height) {
@@ -222,7 +232,8 @@ RenderConfigSnapshot snapshotRenderConfigLocked() {
         rttyDecoderEnabled,
         rttyBaud,
         rttyShiftHz,
-        rttyInvert};
+        rttyInvert,
+        wefaxDecoderEnabled};
 }
 
 bool sameRenderConfig(const RenderConfigSnapshot& a, const RenderConfigSnapshot& b) {
@@ -300,7 +311,7 @@ void computeCurrentViewWindowHz(double& outViewStartHz, double& outViewSpanHz) {
         zoomEnabled,
         zoomCenteredFromTouch,
         zoomCenterFrequencyHz,
-        cwDecoderEnabled || rttyDecoderEnabled);
+        anyDecoderEnabledLocked());
     double binHz = static_cast<double>(currentSampleRate) / static_cast<double>(kFftSize);
     outViewStartHz = static_cast<double>(scaleSpan.startBin) * binHz;
     outViewSpanHz = static_cast<double>(scaleSpan.visibleBins) * binHz;
@@ -434,7 +445,7 @@ Java_hu_ha8mz_belkarx_MainActivity_setZoom(JNIEnv* env, jobject /* this */, jboo
     std::lock_guard<std::mutex> lock(g_mutex);
     zoomEnabled = (enabled == JNI_TRUE);
     // In CW / RTTY mode, zoom in around the decoder's marker instead of the fixed IF frequency.
-    zoomCenteredFromTouch = zoomEnabled && (cwDecoderEnabled || rttyDecoderEnabled) && adjustableMarkerEnabled;
+    zoomCenteredFromTouch = zoomEnabled && anyDecoderEnabledLocked() && adjustableMarkerEnabled;
     if (zoomCenteredFromTouch) zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;
     LOGI("setZoom: %s", zoomEnabled ? "true" : "false (±24kHz @DC)");
 }
@@ -890,6 +901,15 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
     }
     rttyWasRunning = rttyRunning;
 
+    thread_local bool wefaxWasRunning = false;
+    bool wefaxRunning = config.wefaxEnabled && config.adjustableMarkerEnabled;
+    if (wefaxRunning) {
+        if (!wefaxWasRunning) g_wefaxDecoder.resetDsp();
+        g_wefaxDecoder.configure(config.sampleRate, config.adjustableMarkerFrequencyHz);
+        g_wefaxDecoder.process(&real[fftSize - kHopSize], &imag[fftSize - kHopSize], kHopSize);
+    }
+    wefaxWasRunning = wefaxRunning;
+
     auto fftStart = Clock::now();
     fft(real, imag);
     fftNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - fftStart).count();
@@ -1077,7 +1097,7 @@ bool sameOverlayConfig(const RenderConfigSnapshot& a, const RenderConfigSnapshot
            a.adjustableMarkerFrequencyHz == b.adjustableMarkerFrequencyHz &&
            a.showSpectrum == b.showSpectrum && a.cwEnabled == b.cwEnabled && a.bottomInset == b.bottomInset &&
            a.rttyEnabled == b.rttyEnabled && a.rttyBaud == b.rttyBaud && a.rttyShiftHz == b.rttyShiftHz &&
-           a.rttyInvert == b.rttyInvert;
+           a.rttyInvert == b.rttyInvert && a.wefaxEnabled == b.wefaxEnabled;
 }
 
 // Draws the frequency scale, the demod marker and the adjustable marker into `dest`.
@@ -1121,6 +1141,13 @@ void drawOverlayMarks(uint32_t* dest, int width, int height, const RenderConfigS
             double bandHalfWidth = 0.75 * config.rttyBaud;
             drawBand(markHz, bandHalfWidth, 0x5000FF40u);
             drawBand(spaceHz, bandHalfWidth, 0x500090FFu);
+        } else if (config.wefaxEnabled) {
+            // WEFAX: the +-400 Hz video band, with the black (orange) and white edges marked.
+            double center = config.adjustableMarkerFrequencyHz;
+            double deviation = WefaxDecoder::kDeviationHz;
+            drawBand(center, deviation, 0x28FFFFFFu);
+            drawBand(center - deviation, 0.0, 0xC00090FFu);
+            drawBand(center + deviation, 0.0, 0xC0FFFFFFu);
         }
     }
     if (config.adjustableMarkerEnabled) {
@@ -1339,6 +1366,84 @@ Java_hu_ha8mz_belkarx_MainActivity_rttyGetScope(JNIEnv* env, jobject, jfloatArra
     points.resize(2 * RttyDecoder::kScopePoints);
     int count = g_rttyDecoder.copyScope(points.data(), capacity);
     env->SetFloatArrayRegion(out, 0, 2 * count, points.data());
+    return count;
+}
+
+// ============================================================================
+// WEFAX decoder controls (UI thread)
+// ============================================================================
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_setWefaxEnabled(JNIEnv*, jobject, jboolean enabled) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    wefaxDecoderEnabled = (enabled == JNI_TRUE);
+    // As with CW: with zoom already on, the narrow zoom window is centered on the marker.
+    if (wefaxDecoderEnabled && zoomEnabled && adjustableMarkerEnabled && !zoomCenteredFromTouch) {
+        zoomCenteredFromTouch = true;
+        zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;
+    }
+    LOGI("setWefaxEnabled: %s", wefaxDecoderEnabled ? "true" : "false");
+}
+
+// Lines per minute, index of cooperation, inverted gray scale, slant (sample clock error, ppm),
+// line start shift (fraction of a line).
+// Any of these can be changed during or after the reception: the image is rendered again.
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_setWefaxParams(JNIEnv*, jobject, jint lpm, jint ioc, jboolean invert,
+                                                  jfloat slantPpm, jfloat shift, jboolean autoApt) {
+    g_wefaxDecoder.setRenderParams(lpm, ioc, invert == JNI_TRUE, slantPpm, shift);
+    g_wefaxDecoder.setAuto(autoApt == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_wefaxStart(JNIEnv*, jobject) {
+    g_wefaxDecoder.start();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_wefaxStop(JNIEnv*, jobject) {
+    g_wefaxDecoder.stop();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_wefaxClear(JNIEnv*, jobject) {
+    g_wefaxDecoder.clear();
+}
+
+// Sets the left edge of the image to (line, fraction of the line) of the given rendering.
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_wefaxSetLineStart(JNIEnv*, jobject, jint generation, jint line, jfloat fraction) {
+    g_wefaxDecoder.setLineStart(generation, line, fraction);
+}
+
+// Renders pending lines, then fills out[0..7] with: state, phasing, lines, width, generation,
+// APT tone (Hz), IOC, recorded tenths of a second.
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_wefaxGetStatus(JNIEnv* env, jobject, jintArray out) {
+    if (out == nullptr || env->GetArrayLength(out) < 8) return;
+    g_wefaxDecoder.service();
+    WefaxStatus status = g_wefaxDecoder.status();
+    jint values[8] = {static_cast<jint>(status.state), status.phasing, status.lines, status.width,
+                      status.generation, status.aptTone, status.ioc,
+                      static_cast<jint>(std::lround(status.seconds * 10.0f))};
+    env->SetIntArrayRegion(out, 0, 8, values);
+}
+
+// Copies finished image lines from `firstLine` on (width bytes each, 0 = black) into `out`.
+// Returns the number of lines copied, or -1 if the image was rendered again since `generation`.
+extern "C" JNIEXPORT jint JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_wefaxCopyRows(JNIEnv* env, jobject, jint generation, jint firstLine,
+                                                 jint width, jbyteArray out) {
+    if (out == nullptr || width <= 0) return 0;
+    int maxLines = static_cast<int>(env->GetArrayLength(out)) / width;
+    if (maxLines <= 0) return 0;
+    thread_local std::vector<uint8_t> buffer;
+    buffer.resize(static_cast<size_t>(maxLines) * width);
+    WefaxStatus status = g_wefaxDecoder.status();
+    if (status.width != width) return -1;
+    int count = g_wefaxDecoder.copyRows(generation, firstLine, buffer.data(), maxLines);
+    if (count > 0) {
+        env->SetByteArrayRegion(out, 0, count * width, reinterpret_cast<const jbyte*>(buffer.data()));
+    }
     return count;
 }
 

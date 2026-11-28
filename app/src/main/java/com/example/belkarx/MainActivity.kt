@@ -28,6 +28,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.ToggleButton
 import android.view.ViewGroup
 import android.widget.Toast
 import android.graphics.Color
@@ -41,6 +42,7 @@ import java.util.Date
 import java.util.Locale
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.app.ActivityCompat
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.slider.Slider
@@ -82,6 +84,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var rttyShiftIndex = DEFAULT_RTTY_SHIFT_INDEX
     private val rttyBaudSegments = mutableListOf<TextView>()
     private val rttyShiftSegments = mutableListOf<TextView>()
+    private val wefaxStatus = IntArray(8)
+    private var wefaxLpmIndex = DEFAULT_WEFAX_LPM_INDEX
+    private var wefaxIocIndex = DEFAULT_WEFAX_IOC_INDEX
+    private val wefaxLpmSegments = mutableListOf<TextView>()
+    private val wefaxIocSegments = mutableListOf<TextView>()
+    private var wefaxGeneration = -1     // rendering shown in the image view
+    // Until then a redraw comes from a settings change (not a new image): keep zoom and scroll.
+    private var wefaxKeepViewUntilMs = 0L
+    private var wefaxRowBuffer = ByteArray(0)
     private var colorScaleIndex = 0
     private val colorScaleSwatches = mutableListOf<View>()
     private val cwPollHandler = Handler(Looper.getMainLooper())
@@ -97,6 +108,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             cwPollHandler.postDelayed(this, CW_POLL_INTERVAL_MS)
         }
     }
+    private val wefaxPollRunnable = object : Runnable {
+        override fun run() {
+            pollWefaxDecoder()
+            cwPollHandler.postDelayed(this, CW_POLL_INTERVAL_MS)
+        }
+    }
+    private var pendingWefaxPng: ((java.io.OutputStream) -> Unit)? = null
+    private val saveWefaxLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
+            val writer = pendingWefaxPng
+            pendingWefaxPng = null
+            if (uri != null && writer != null) writeWefaxPng(uri, writer)
+        }
     private val saveLogLauncher =
         registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
             val output = pendingSaveOutput
@@ -154,6 +178,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         cwPollHandler.removeCallbacks(cwPollRunnable)
         cwPollHandler.removeCallbacks(rttyPollRunnable)
+        cwPollHandler.removeCallbacks(wefaxPollRunnable)
         stopVsyncRenderLoop()
         renderHandler?.post { releaseRenderer() }
         renderThread?.quitSafely()
@@ -214,10 +239,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 MotionEvent.ACTION_UP,
                 MotionEvent.ACTION_CANCEL -> {
                     longPressHandler.removeCallbacks(markerLongPressRunnable)
-                    // With a decoder on, releasing the marker snaps it onto the nearest signal
-                    // (in RTTY mode: the center of the nearest mark/space pair).
+                    // With CW or RTTY on, releasing the marker snaps it onto the nearest signal
+                    // (in RTTY mode: the center of the nearest mark/space pair). Not for WEFAX:
+                    // its spectrum follows the picture, there is no steady carrier to snap to.
                     if (event.actionMasked == MotionEvent.ACTION_UP && !longPressTriggered &&
-                        binding.markerToggle.isChecked && decoderOn()) {
+                        binding.markerToggle.isChecked &&
+                        (binding.cwToggle.isChecked || binding.rttyToggle.isChecked)) {
                         snapMarkerToPeak()
                     }
                 }
@@ -307,6 +334,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!isChecked && binding.rttyToggle.isChecked) {
                 binding.rttyToggle.isChecked = false
             }
+            if (!isChecked && binding.wefaxToggle.isChecked) {
+                binding.wefaxToggle.isChecked = false
+            }
             saveSettings()
             Log.d("BelkaRx", "Marker checkbox changed: $isChecked")
         }
@@ -323,8 +353,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Log.d("BelkaRx", "RTTY decoder changed: $isChecked")
         }
 
+        binding.wefaxToggle.setOnCheckedChangeListener { _, isChecked ->
+            applyWefaxEnabled(isChecked)
+            saveSettings()
+            Log.d("BelkaRx", "WEFAX decoder changed: $isChecked")
+        }
+
         binding.cwPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
         binding.rttyPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
+        binding.wefaxPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
+        // The waterfall's height (controls shown or hidden, rotation) caps the WEFAX panel.
+        binding.waterfallSurface.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) binding.waterfallSurface.post { updateWefaxPanelHeight() }
+        }
 
         binding.cwScope.source = { levels, total -> cwGetScope(levels, total) }
         binding.cwScope.onAutoChanged = { enabled ->
@@ -348,13 +389,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.cwSaveButton.setOnClickListener { saveLog(cwOutput) }
 
         setupRttyControls()
+        setupWefaxControls()
 
-        binding.demodModeButton.setOnClickListener {
-            demodModeIndex = (demodModeIndex + 1) % demodModeLabels.size
-            updateDemodModeButtonText()
-            setDemodMode(demodModeIndex)
-            saveSettings()
-            Log.d("BelkaRx", "Demod mode changed: ${demodModeLabels[demodModeIndex]}")
+        // AM / USB / LSB in the bottom bar: one is always selected (tapping it again keeps it).
+        demodItems().forEachIndexed { index, item ->
+            item.setOnClickListener {
+                demodModeIndex = index
+                updateDemodModeButtonText()
+                setDemodMode(demodModeIndex)
+                saveSettings()
+                Log.d("BelkaRx", "Demod mode changed: ${demodModeLabels[demodModeIndex]}")
+            }
         }
 
         binding.spectrumFilledToggle.setOnCheckedChangeListener { _, isChecked ->
@@ -387,6 +432,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         updateSpectrumOptionControlsEnabled(binding.showSpectrumToggle.isChecked)
         applyCwEnabled(binding.cwToggle.isChecked)
         applyRttyEnabled(binding.rttyToggle.isChecked)
+        applyWefaxEnabled(binding.wefaxToggle.isChecked)
         Log.d("BelkaRx", "Initial UI setup: Swap I/Q=${binding.swapIQToggle.isChecked}")
 
 
@@ -404,19 +450,25 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun decoderOn() = binding.cwToggle.isChecked || binding.rttyToggle.isChecked
+    private fun decoderOn() =
+        binding.cwToggle.isChecked || binding.rttyToggle.isChecked || binding.wefaxToggle.isChecked
 
     /** The waterfall overlay keeps the marker above the visible decoder strip. */
     private fun updateOverlayInset() {
-        val panel = listOf(binding.cwPanel, binding.rttyPanel).firstOrNull { it.visibility == View.VISIBLE }
+        val panel = listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel)
+            .firstOrNull { it.visibility == View.VISIBLE }
         setOverlayBottomInset(panel?.height ?: 0)  // a panel just shown updates again after layout
     }
 
-    private fun applyCwEnabled(enabled: Boolean) {
-        // One decoder at a time: they share the marker and the strip at the bottom.
-        if (enabled && binding.rttyToggle.isChecked) {
-            binding.rttyToggle.isChecked = false
+    /** One decoder at a time: they share the marker and the strip at the bottom. */
+    private fun turnOffOtherDecoders(keep: ToggleButton) {
+        for (toggle in listOf(binding.cwToggle, binding.rttyToggle, binding.wefaxToggle)) {
+            if (toggle !== keep && toggle.isChecked) toggle.isChecked = false
         }
+    }
+
+    private fun applyCwEnabled(enabled: Boolean) {
+        if (enabled) turnOffOtherDecoders(binding.cwToggle)
         // The decoder listens at the marker, so turning CW on also turns the marker on.
         if (enabled && !binding.markerToggle.isChecked) {
             binding.markerToggle.isChecked = true
@@ -451,10 +503,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun applyRttyEnabled(enabled: Boolean) {
-        // One decoder at a time: they share the marker and the strip at the bottom.
-        if (enabled && binding.cwToggle.isChecked) {
-            binding.cwToggle.isChecked = false
-        }
+        if (enabled) turnOffOtherDecoders(binding.rttyToggle)
         // The decoder is centered on the marker, so turning RTTY on also turns the marker on.
         if (enabled && !binding.markerToggle.isChecked) {
             binding.markerToggle.isChecked = true
@@ -521,6 +570,245 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             else -> RttyScopeView.SPACE_COLOR
         }
         binding.rttySignalIndicator.backgroundTintList = ColorStateList.valueOf(color)
+    }
+
+    private fun applyWefaxEnabled(enabled: Boolean) {
+        if (enabled) turnOffOtherDecoders(binding.wefaxToggle)
+        // The decoder is centered on the marker, so turning WEFAX on also turns the marker on.
+        if (enabled && !binding.markerToggle.isChecked) {
+            binding.markerToggle.isChecked = true
+        }
+        // Turning the decoder off ends a recording; the image stays until a new one starts.
+        if (!enabled) wefaxStop()
+        setWefaxEnabled(enabled)
+        binding.wefaxPanel.visibility = if (enabled) View.VISIBLE else View.GONE
+        updateOverlayInset()
+        cwPollHandler.removeCallbacks(wefaxPollRunnable)
+        if (enabled) {
+            cwPollHandler.post(wefaxPollRunnable)
+        } else {
+            binding.wefaxStateIndicator.backgroundTintList = ColorStateList.valueOf(CW_COLOR_IDLE)
+        }
+    }
+
+    /** LPM and IOC choices, slant, Auto, Invert, Start/Stop, Save, Clear and the image gestures. */
+    private fun setupWefaxControls() {
+        buildSegments(
+            binding.wefaxLpmRow, WEFAX_LPMS.map { it.toString() }.toTypedArray(),
+            WEFAX_LPMS.map { "$it lines per minute" }, wefaxLpmSegments,
+        ) {
+            wefaxLpmIndex = it
+            applyWefaxParams()
+            saveSettings()
+        }
+        buildSegments(
+            binding.wefaxIocRow, WEFAX_IOCS.map { it.toString() }.toTypedArray(),
+            WEFAX_IOCS.map { "index of cooperation $it" }, wefaxIocSegments,
+        ) {
+            wefaxIocIndex = it
+            applyWefaxParams()
+            saveSettings()
+        }
+        binding.wefaxInvertToggle.setOnCheckedChangeListener { _, _ ->
+            applyWefaxParams()
+            saveSettings()
+        }
+        binding.wefaxAutoToggle.setOnCheckedChangeListener { _, _ ->
+            applyWefaxParams()
+            saveSettings()
+        }
+        bindWefaxRedrawSlider(binding.wefaxSlantSlider)
+        bindWefaxRedrawSlider(binding.wefaxShiftSlider)
+        binding.wefaxStartButton.setOnClickListener {
+            val state = wefaxStatus[0]
+            if (state == WEFAX_STATE_START_TONE || state == WEFAX_STATE_RECEIVING) {
+                wefaxStop()
+            } else {
+                confirmDropWefaxImage("Start a new image?") {
+                    wefaxKeepViewUntilMs = 0L
+                    wefaxStart()
+                }
+            }
+            pollWefaxDecoder()
+        }
+        binding.wefaxClearButton.setOnClickListener {
+            confirmDropWefaxImage("Clear the image?") {
+                wefaxKeepViewUntilMs = 0L
+                wefaxClear()
+                pollWefaxDecoder()
+            }
+        }
+        binding.wefaxSaveButton.setOnClickListener { saveWefaxImage() }
+        binding.wefaxImage.onLineStartPicked = { line, fraction ->
+            keepWefaxViewOnRedraw()
+            wefaxSetLineStart(wefaxGeneration, line, fraction)
+            Toast.makeText(this, "Left edge of the image set", Toast.LENGTH_SHORT).show()
+        }
+        showWefaxSlant()
+        applyWefaxParams()
+    }
+
+    /**
+     * Slant and Shift: the label follows the thumb; the image is rendered again (whole image)
+     * only when the thumb is let go, or at once for a change not made by dragging.
+     */
+    private fun bindWefaxRedrawSlider(slider: Slider) {
+        var dragging = false
+        slider.addOnChangeListener { _: Slider, _: Float, fromUser: Boolean ->
+            showWefaxSlant()
+            if (!fromUser || !dragging) {
+                applyWefaxParams()
+                if (fromUser) saveSettings()
+            }
+        }
+        slider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: Slider) {
+                dragging = true
+            }
+
+            override fun onStopTrackingTouch(slider: Slider) {
+                dragging = false
+                applyWefaxParams()
+                saveSettings()
+            }
+        })
+    }
+
+    private fun showWefaxSlant() {
+        binding.wefaxSlantText.text =
+            String.format(Locale.US, "Slant %+d", binding.wefaxSlantSlider.value.toInt())
+        binding.wefaxShiftText.text =
+            String.format(Locale.US, "Shift %+.1f%%", binding.wefaxShiftSlider.value)
+    }
+
+    private fun keepWefaxViewOnRedraw() {
+        wefaxKeepViewUntilMs = System.currentTimeMillis() + 1500L
+    }
+
+    private fun applyWefaxParams() {
+        keepWefaxViewOnRedraw()
+        showSelectedSegment(wefaxLpmSegments, wefaxLpmIndex)
+        showSelectedSegment(wefaxIocSegments, wefaxIocIndex)
+        setWefaxParams(
+            WEFAX_LPMS[wefaxLpmIndex], WEFAX_IOCS[wefaxIocIndex], binding.wefaxInvertToggle.isChecked,
+            binding.wefaxSlantSlider.value, binding.wefaxShiftSlider.value / 100f,
+            binding.wefaxAutoToggle.isChecked,
+        )
+    }
+
+    /** Runs [action] at once if there is no image, otherwise after the user confirms. */
+    private fun confirmDropWefaxImage(title: String, action: () -> Unit) {
+        if (binding.wefaxImage.lineCount == 0) {
+            action()
+            return
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("The current image is dropped. Save it first if you want to keep it.")
+            .setPositiveButton("OK") { _, _ -> action() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun pollWefaxDecoder() {
+        wefaxGetStatus(wefaxStatus)
+        val state = wefaxStatus[0]
+        val phasing = wefaxStatus[1]
+        val lines = wefaxStatus[2]
+        val width = wefaxStatus[3]
+        val generation = wefaxStatus[4]
+        val aptTone = wefaxStatus[5]
+        val ioc = wefaxStatus[6]
+        val seconds = wefaxStatus[7] / 10
+
+        // New lines; the whole image again when it was rendered again (settings changed).
+        val image = binding.wefaxImage
+        if (generation != wefaxGeneration || width != image.imageWidth) {
+            // A redraw asked for here (settings, left edge) keeps the zoom and scroll position.
+            image.reset(width, keepView = System.currentTimeMillis() < wefaxKeepViewUntilMs)
+            wefaxGeneration = generation
+        }
+        if (wefaxRowBuffer.size < width * WEFAX_COPY_LINES) wefaxRowBuffer = ByteArray(width * WEFAX_COPY_LINES)
+        var chunks = 0
+        while (image.lineCount < lines && chunks++ < 32) {
+            val count = wefaxCopyRows(generation, image.lineCount, width, wefaxRowBuffer)
+            if (count < 0) {
+                wefaxGeneration = -1  // rendered again meanwhile: start over at the next poll
+                break
+            }
+            if (count == 0) break
+            image.appendLines(wefaxRowBuffer, count)
+        }
+
+        // An APT start tone selects the IOC.
+        val iocIndex = WEFAX_IOCS.indexOf(ioc)
+        if (iocIndex >= 0 && iocIndex != wefaxIocIndex) {
+            wefaxIocIndex = iocIndex
+            showSelectedSegment(wefaxIocSegments, wefaxIocIndex)
+            saveSettings()
+        }
+
+        val recording = state == WEFAX_STATE_START_TONE || state == WEFAX_STATE_RECEIVING
+        setTextIfChanged(binding.wefaxStartButton, if (recording) "Stop" else "Start")
+        val duration = String.format(Locale.US, "%d:%02d", seconds / 60, seconds % 60)
+        val phasingText = when (phasing) {
+            1 -> " · phasing"
+            2 -> " · phasing, aligned"
+            else -> ""
+        }
+        val statusText = when (state) {
+            WEFAX_STATE_START_TONE -> "Start tone (IOC $ioc), waiting for phasing"
+            WEFAX_STATE_RECEIVING ->
+                "Receiving $duration · $lines lines$phasingText" + if (aptTone == 450) " · stop tone" else ""
+            WEFAX_STATE_STOPPED -> "Stopped · $lines lines ($duration)"
+            else -> if (binding.wefaxAutoToggle.isChecked) "Waiting for a start tone" else "Idle"
+        } + if (!isRecording.get() && recording) " · audio off" else ""
+        setTextIfChanged(binding.wefaxStatusText, statusText)
+        image.hint = if (binding.wefaxAutoToggle.isChecked) {
+            "Auto: the image starts on the APT start tone"
+        } else {
+            "Tune the marker to the signal center, then Start"
+        }
+        val color = when (state) {
+            WEFAX_STATE_START_TONE -> WEFAX_COLOR_TONE
+            WEFAX_STATE_RECEIVING -> if (phasing == 1 || phasing == 2) WEFAX_COLOR_TONE else CW_COLOR_KEY_DOWN
+            WEFAX_STATE_STOPPED -> WEFAX_COLOR_STOPPED
+            else -> CW_COLOR_IDLE
+        }
+        binding.wefaxStateIndicator.backgroundTintList = ColorStateList.valueOf(color)
+    }
+
+    /** Polled labels: setting the same text again would still lay the panel out again. */
+    private fun setTextIfChanged(view: TextView, text: String) {
+        if (view.text.toString() != text) view.text = text
+    }
+
+    private fun saveWefaxImage() {
+        if (binding.wefaxImage.lineCount == 0) {
+            Toast.makeText(this, "No image yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingWefaxPng = binding.wefaxImage.pngWriter()
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        saveWefaxLauncher.launch("BelkaRx-WEFAX-$stamp.png")
+    }
+
+    private fun writeWefaxPng(uri: Uri, writer: (java.io.OutputStream) -> Unit) {
+        // Compressing a 20-minute chart takes a moment: off the UI thread.
+        Thread {
+            val ok = try {
+                contentResolver.openOutputStream(uri)?.use { writer(it) } != null
+            } catch (e: Exception) {
+                Log.e("BelkaRx", "Saving WEFAX image failed: ${e.message}")
+                false
+            }
+            runOnUiThread {
+                Toast.makeText(
+                    this, if (ok) "WEFAX image saved" else "Could not save the WEFAX image",
+                    if (ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                ).show()
+            }
+        }.start()
     }
 
     /**
@@ -701,6 +989,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.rttyScope.layoutParams = binding.rttyScope.layoutParams.apply {
             height = dp(if (landscape) 88 else 140)
         }
+        arrangeDecoderBar(landscape)
+        updateWefaxPanelHeight()
         // RTTY settings: captions above the choices in portrait, beside them in landscape.
         for (group in listOf(binding.rttyBaudGroup, binding.rttyShiftGroup)) {
             group.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -727,7 +1017,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             binding.spinnerContainer,
             binding.sensitivityView,
             binding.contrastView,
-            binding.demodModeButton,
             binding.showSpectrumToggle,
             binding.spectrumOptionsContainer
         )
@@ -757,21 +1046,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
 
-        fun getTopModeButtonParams() = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            setMargins(dp(8), 0, dp(8), 0)
-        }
-
         if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
             // In Landscape: Sensitivity & Contrast on top, Color Scale in dropdown,
             // spectrum option toggles continue inline on the main toggle row.
             binding.sensitivityView.layoutParams = getTopParams()
-            binding.demodModeButton.layoutParams = getTopModeButtonParams()
-            binding.contrastView.layoutParams = getTopParams()
+            binding.contrastView.layoutParams = getTopParams(dp(16))
             topContainer.addView(binding.sensitivityView)
-            topContainer.addView(binding.demodModeButton)
             topContainer.addView(binding.contrastView)
             
             binding.spinnerContainer.layoutParams = getDropParams()
@@ -797,19 +1077,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             dropdownContainer.addView(binding.spinnerContainer)
             dropdownContainer.addView(binding.contrastView)
 
-            binding.demodModeButton.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                setMargins(4, 0, 0, 0)
-            }
-            val markerIndex = mainToggleContainer.indexOfChild(binding.markerToggle)
-            if (markerIndex >= 0) {
-                mainToggleContainer.addView(binding.demodModeButton, markerIndex + 1)
-            } else {
-                mainToggleContainer.addView(binding.demodModeButton)
-            }
-
             binding.showSpectrumToggle.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -822,6 +1089,95 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         distributeEvenly(mainToggleContainer)
         distributeEvenly(binding.spectrumOptionsContainer)
+    }
+
+    /** AM, USB, LSB items of the bottom bar, in [demodModeLabels] order. */
+    private fun demodItems() = listOf(binding.demodAmItem, binding.demodUsbItem, binding.demodLsbItem)
+
+    /**
+     * Bottom bar (demodulation | decoders): a tool bar under the waterfall in portrait, a rail on
+     * its right in landscape. The items share the length; thin lines separate the items, a
+     * longer one the two groups. The decoder panels sit on the waterfall, against the bar.
+     */
+    private fun arrangeDecoderBar(landscape: Boolean) {
+        val bar = binding.decoderBar
+        bar.orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        bar.setBackgroundResource(if (landscape) R.drawable.bg_decoder_bar_side else R.drawable.bg_decoder_bar_bottom)
+        bar.setPadding(if (landscape) dp(1) else 0, if (landscape) 0 else dp(1), 0, 0)
+        for (i in 0 until bar.childCount) {
+            val child = bar.getChildAt(i)
+            child.layoutParams = when (child.tag) {
+                // Separators: 1 dp across the bar; between items short, between the groups longer.
+                "item", "group" -> {
+                    val length = dp(if (child.tag == "group") 40 else 24)
+                    (if (landscape) {
+                        LinearLayout.LayoutParams(length, dp(1))
+                    } else {
+                        LinearLayout.LayoutParams(dp(1), length)
+                    }).apply { gravity = Gravity.CENTER }
+                }
+                // Items share the length; in landscape they shrink to fit the height.
+                else -> if (landscape) {
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                } else {
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            }
+            if (child is ToggleButton) {
+                // Landscape rail: less padding, so six items fit beside a short waterfall.
+                val vertical = dp(if (landscape) 2 else 10)
+                child.setPadding(0, vertical, 0, vertical)
+                child.compoundDrawablePadding = dp(if (landscape) 1 else 4)
+                child.minHeight = dp(if (landscape) 40 else 56)
+                child.minimumHeight = child.minHeight
+            }
+        }
+
+        val root = binding.root
+        val set = ConstraintSet()
+        set.clone(root)
+        val parent = ConstraintSet.PARENT_ID
+        val surface = binding.waterfallSurface.id
+        val panels = listOf(binding.cwPanel.id, binding.rttyPanel.id, binding.wefaxPanel.id)
+        set.clear(bar.id)
+        if (landscape) {
+            set.constrainWidth(bar.id, dp(76))
+            set.constrainHeight(bar.id, 0)
+            set.connect(bar.id, ConstraintSet.TOP, surface, ConstraintSet.TOP)
+            set.connect(bar.id, ConstraintSet.BOTTOM, parent, ConstraintSet.BOTTOM)
+            set.connect(bar.id, ConstraintSet.END, parent, ConstraintSet.END)
+            for (id in listOf(surface) + panels) {
+                set.connect(id, ConstraintSet.BOTTOM, parent, ConstraintSet.BOTTOM)
+                set.connect(id, ConstraintSet.END, bar.id, ConstraintSet.START)
+            }
+        } else {
+            set.constrainWidth(bar.id, 0)
+            set.constrainHeight(bar.id, ConstraintSet.WRAP_CONTENT)
+            set.connect(bar.id, ConstraintSet.START, parent, ConstraintSet.START)
+            set.connect(bar.id, ConstraintSet.END, parent, ConstraintSet.END)
+            set.connect(bar.id, ConstraintSet.BOTTOM, parent, ConstraintSet.BOTTOM)
+            for (id in listOf(surface) + panels) {
+                set.connect(id, ConstraintSet.BOTTOM, bar.id, ConstraintSet.TOP)
+                set.connect(id, ConstraintSet.END, parent, ConstraintSet.END)
+            }
+        }
+        set.applyTo(root)
+    }
+
+    /**
+     * WEFAX panel: half the screen in portrait, most of it in landscape (the image needs room),
+     * but never taller than the waterfall it covers (between the top controls and the decoder bar).
+     */
+    private fun updateWefaxPanelHeight() {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        var height = (resources.displayMetrics.heightPixels * (if (landscape) 0.75f else 0.5f)).toInt()
+        val available = binding.waterfallSurface.height
+        if (available > 0) height = minOf(height, available)
+        val params = binding.wefaxPanel.layoutParams
+        if (params.height != height) {
+            params.height = height
+            binding.wefaxPanel.layoutParams = params
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -1166,7 +1522,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun updateDemodModeButtonText() {
-        binding.demodModeButton.text = demodModeLabels[demodModeIndex]
+        demodItems().forEachIndexed { index, item -> item.isChecked = index == demodModeIndex }
     }
 
     private fun saveSettings() {
@@ -1182,6 +1538,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         editor.putInt("rttyBaud", rttyBaudIndex)
         editor.putInt("rttyShift", rttyShiftIndex)
         editor.putBoolean("rttyInvert", binding.rttyInvertToggle.isChecked)
+        editor.putBoolean("wefax", binding.wefaxToggle.isChecked)
+        editor.putInt("wefaxLpm", wefaxLpmIndex)
+        editor.putInt("wefaxIoc", wefaxIocIndex)
+        editor.putBoolean("wefaxInvert", binding.wefaxInvertToggle.isChecked)
+        editor.putBoolean("wefaxAuto", binding.wefaxAutoToggle.isChecked)
+        editor.putFloat("wefaxSlant", binding.wefaxSlantSlider.value)
+        editor.putFloat("wefaxShift", binding.wefaxShiftSlider.value)
         editor.putInt("demodMode", demodModeIndex)
         editor.putBoolean("spectrumFilled", binding.spectrumFilledToggle.isChecked)
         editor.putBoolean("spectrumConstantColor", binding.spectrumConstantColorToggle.isChecked)
@@ -1204,6 +1567,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val rttyBaud = prefs.getInt("rttyBaud", DEFAULT_RTTY_BAUD_INDEX)
         val rttyShift = prefs.getInt("rttyShift", DEFAULT_RTTY_SHIFT_INDEX)
         val rttyInvert = prefs.getBoolean("rttyInvert", false)
+        val wefax = prefs.getBoolean("wefax", false)
+        val wefaxLpm = prefs.getInt("wefaxLpm", DEFAULT_WEFAX_LPM_INDEX)
+        val wefaxIoc = prefs.getInt("wefaxIoc", DEFAULT_WEFAX_IOC_INDEX)
+        val wefaxInvert = prefs.getBoolean("wefaxInvert", false)
+        val wefaxAuto = prefs.getBoolean("wefaxAuto", true)
+        val wefaxSlant = prefs.getFloat("wefaxSlant", 0f)
+        val wefaxShift = prefs.getFloat("wefaxShift", 0f)
         val demodMode = prefs.getInt("demodMode", 0)
         val spectrumFilled = prefs.getBoolean("spectrumFilled", false)
         val spectrumConstantColor = prefs.getBoolean("spectrumConstantColor", false)
@@ -1221,6 +1591,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.rttyInvertToggle.isChecked = rttyInvert
         applyRttyParams()
         binding.rttyToggle.isChecked = rtty && marker && !cw
+        wefaxLpmIndex = wefaxLpm.coerceIn(0, WEFAX_LPMS.lastIndex)
+        wefaxIocIndex = wefaxIoc.coerceIn(0, WEFAX_IOCS.lastIndex)
+        binding.wefaxInvertToggle.isChecked = wefaxInvert
+        binding.wefaxAutoToggle.isChecked = wefaxAuto
+        binding.wefaxSlantSlider.value = wefaxSlant.coerceIn(
+            binding.wefaxSlantSlider.valueFrom, binding.wefaxSlantSlider.valueTo,
+        ).let { kotlin.math.round(it) }
+        // Shift: whole tenths of a percent (the slider's step).
+        binding.wefaxShiftSlider.value = (kotlin.math.round(wefaxShift * 10f) / 10f).coerceIn(
+            binding.wefaxShiftSlider.valueFrom, binding.wefaxShiftSlider.valueTo,
+        )
+        applyWefaxParams()
+        binding.wefaxToggle.isChecked = wefax && marker && !cw && !rtty
         binding.cwScope.thresholdDb = prefs.getFloat("cwThresholdDb", CwScopeView.DEFAULT_THRESHOLD_DB)
         setCwThresholdDb(binding.cwScope.thresholdDb)
         binding.cwScope.autoMode = prefs.getBoolean("cwThresholdAuto", true)
@@ -1308,6 +1691,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun rttyPollText(): String
     private external fun rttyGetStatus(out: FloatArray)
     private external fun rttyGetScope(out: FloatArray): Int
+    private external fun setWefaxEnabled(enabled: Boolean)
+    private external fun setWefaxParams(
+        lpm: Int, ioc: Int, invert: Boolean, slantPpm: Float, shift: Float, autoApt: Boolean,
+    )
+    private external fun wefaxStart()
+    private external fun wefaxStop()
+    private external fun wefaxClear()
+    private external fun wefaxSetLineStart(generation: Int, line: Int, fraction: Float)
+    private external fun wefaxGetStatus(out: IntArray)
+    private external fun wefaxCopyRows(generation: Int, firstLine: Int, width: Int, out: ByteArray): Int
     private external fun setSurfaceSize(width: Int, height: Int)
     private external fun setSensitivity(value: Int)
     private external fun setContrast(value: Int)
@@ -1362,6 +1755,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Shifts in Hz: 85 (narrow utility), 170 (amateur), 425 / 450 (DWD), 850 (wide utility).
         private val RTTY_SHIFTS = intArrayOf(85, 170, 425, 450, 850)
         private const val DEFAULT_RTTY_SHIFT_INDEX = 3
+
+        // WEFAX: DWD and most stations send 120 LPM, IOC 576.
+        private val WEFAX_LPMS = intArrayOf(60, 90, 120, 240)
+        private const val DEFAULT_WEFAX_LPM_INDEX = 2
+        private val WEFAX_IOCS = intArrayOf(288, 576)
+        private const val DEFAULT_WEFAX_IOC_INDEX = 1
+        private const val WEFAX_COPY_LINES = 64  // lines per copy from the decoder
+        // Decoder states (WefaxState in WefaxDecoder.h).
+        private const val WEFAX_STATE_START_TONE = 1
+        private const val WEFAX_STATE_RECEIVING = 2
+        private const val WEFAX_STATE_STOPPED = 3
+        private const val WEFAX_COLOR_TONE = 0xFFFFB300.toInt()
+        private const val WEFAX_COLOR_STOPPED = 0xFF4A90D9.toInt()
 
         init {
             System.loadLibrary("belkarx")

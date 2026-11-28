@@ -69,4 +69,22 @@
         <item name="trackColorInactive">#33FFFFFF</item>
         <item name="haloColor">#33BB86FC</item>
     </style>
+
+    <!-- Decoder bar item (CW / RTTY / FAX): icon above a small label, no frame. -->
+    <style name="Widget.BelkaRx.NavItem" parent="">
+        <item name="android:background">@drawable/bg_nav_item</item>
+        <item name="android:textColor">@color/nav_item_text</item>
+        <item name="android:drawableTint">@color/nav_item_text</item>
+        <item name="android:drawablePadding">4dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:minHeight">56dp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:stateListAnimator">@null</item>
+    </style>
 </resources>

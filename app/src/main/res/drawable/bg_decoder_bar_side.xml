@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Decoder rail on the right (landscape): gray, with a thin line on the left. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <color android:color="#232427" />
+    </item>
+    <item android:left="1dp">
+        <color android:color="#18191B" />
+    </item>
+</layer-list>

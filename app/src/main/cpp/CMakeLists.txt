@@ -9,7 +9,9 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
     RenderHelpers.cpp
     GlWaterfall.cpp
     CwDecoder.cpp
-    RttyDecoder.cpp)
+    RttyDecoder.cpp
+    WefaxDecoder.cpp
+    DspBlocks.cpp)
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
     android

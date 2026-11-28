@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "DspBlocks.h"
+
 struct RttyStatus {
     float snrDb;   // tone level over the level in the other (idle) filter, dB
     bool signal;   // squelch open: characters are printed
@@ -44,26 +46,6 @@ public:
     static constexpr float kSquelchCloseDb = 6.0f;  // ... and to keep printing
 
 private:
-    struct ComplexFirDecimator {
-        std::vector<float> taps;
-        std::vector<float> bufI, bufQ;  // each sample stored twice: the window is always contiguous
-        int pos = 0;
-        int phase = 0;
-        int decim = 1;
-        void design(double fs, double cutoffHz, int numTaps, int decimation, bool blackman);
-        void clear();
-        // Returns true when an output sample is produced.
-        bool push(float i, float q, float& outI, float& outQ);
-    };
-
-    struct Oscillator {
-        double re = 1.0, im = 0.0, stepRe = 1.0, stepIm = 0.0;
-        void setFrequency(double hz, double fs);
-        // Multiplies (i, q) by the oscillator and advances it.
-        void mix(float i, float q, float& outI, float& outQ);
-        void normalize();
-    };
-
     void designToneFilters();
     void retuneTones();
     void resetLevels();
