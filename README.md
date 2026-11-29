@@ -131,5 +131,5 @@ The RTTY mode, baud rate, shift and Invert are remembered between sessions.
 * Built with Android Studio, in Kotlin.
 * Native Processing (C/C++): FFT (Fast Fourier Transform) calculations and the CW and RTTY decoders.
 * Rendering: the waterfall is drawn with OpenGL ES 3 on a dedicated render thread, scrolling smoothly at the display refresh rate.
-* Audio capture: Android AudioRecord with the UNPROCESSED source, stereo 16-bit, at 192 kHz (the actual rate depends on the hardware). If the phone has no unprocessed input, a message says so, because Android's automatic gain control may then alter the signal.
+* Audio capture: Android AudioRecord with the UNPROCESSED source, stereo 16-bit, at 48 kHz: the Belka's I/Q bandwidth, and the native rate of common USB sound cards (a higher rate would only be resampled by Android). If the phone has no unprocessed input, a message says so, because Android's automatic gain control may then alter the signal.
 * Minimum Android version: 9 (API 28).

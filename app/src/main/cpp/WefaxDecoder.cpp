@@ -167,6 +167,7 @@ void WefaxDecoder::aptBlockLocked() {
                                : raw_.size();
         if (toneStart < raw_.size()) raw_.resize(toneStart);
         state_ = WefaxState::Stopped;
+        stopTones_++;
         invalidateRenderLocked();  // the last lines may be gone
     }
 }
@@ -279,7 +280,8 @@ WefaxStatus WefaxDecoder::status() const {
             generation_,
             aptTone_,
             ioc_,
-            rawRate_ > 0.0 ? static_cast<float>(raw_.size() / rawRate_) : 0.0f};
+            rawRate_ > 0.0 ? static_cast<float>(raw_.size() / rawRate_) : 0.0f,
+            stopTones_};
 }
 
 int WefaxDecoder::copyRows(int generation, int firstLine, uint8_t* out, int maxLines) const {

@@ -69,10 +69,10 @@ ANativeWindow* g_nativeWindow = nullptr;
 static std::mutex g_windowMutex;
 static int g_windowGeneration = 0;  // bumped on every window change; forces a full redraw
 
-// One FFT line is produced per kHopSize stereo frames (4096-point FFT, 50% overlap).
-// MainActivity uses the same hop. Only the initial line-rate estimate depends on it:
-// the real rate is measured from the arrival times of the lines.
-constexpr int kHopSize = 2048;
+// One FFT line is produced per hop (half an FFT window, see fftSizeForRate): 10.7 ms at every
+// sample rate. MainActivity sends one window per call. Only the initial line-rate estimate
+// depends on it: the real rate is measured from the arrival times of the lines.
+constexpr double kInitialRowsPerSecond = 93.75;
 
 // Waterfall history. The audio thread writes one row per FFT line into slot
 // (rowIndex % capacityRows) and then publishes rowsWritten; the render thread scrolls through
@@ -107,7 +107,7 @@ static std::mutex g_snapMutex;
 static std::vector<float> g_snapPower;
 
 // Measured waterfall row rate (rows per second), written by the audio thread.
-static std::atomic<double> g_rowsPerSecond{192000.0 / kHopSize};
+static std::atomic<double> g_rowsPerSecond{kInitialRowsPerSecond};
 
 namespace {
 
@@ -277,7 +277,7 @@ double computeReferenceFrequencyHz(int width, int sampleRate, int mode) {
         return 0.0;
     }
 
-    constexpr int kFftSize = 4096;
+    const int kFftSize = fftSizeForRate(sampleRate);
     SpectrumSpan referenceSpan = computeSpectrumSpan(kFftSize, sampleRate, false, false, 0.0);
     double binHz = static_cast<double>(sampleRate) / static_cast<double>(kFftSize);
     int referenceMarkerX = computeMarkerX(width, false);
@@ -294,7 +294,7 @@ void computeCurrentViewWindowHz(double& outViewStartHz, double& outViewSpanHz) {
         return;
     }
 
-    constexpr int kFftSize = 4096;
+    const int kFftSize = fftSizeForRate(currentSampleRate);
     SpectrumSpan scaleSpan = computeSpectrumSpan(
         kFftSize,
         currentSampleRate,
@@ -459,9 +459,10 @@ Java_hu_ha8mz_belkarx_MainActivity_setZoomFromTouch(JNIEnv* env, jobject /* this
     float clampedX = std::max(0.0f, std::min(touchX, static_cast<float>(surfaceWidth - 1)));
     double normalized = static_cast<double>(clampedX) / static_cast<double>(surfaceWidth - 1);
 
-    constexpr int kFftSize = 4096;
-    int fullVisibleBins = kFftSize / 4;
-    int fullStartBin = -(fullVisibleBins / 2);
+    const int kFftSize = fftSizeForRate(currentSampleRate);
+    SpectrumSpan fullSpan = computeSpectrumSpan(kFftSize, currentSampleRate, false, false, 0.0);
+    int fullVisibleBins = fullSpan.visibleBins;
+    int fullStartBin = fullSpan.startBin;
     double tappedBin = static_cast<double>(fullStartBin) + (normalized * static_cast<double>(fullVisibleBins));
     double fullEndBin = static_cast<double>(fullStartBin + fullVisibleBins - 1);
     if (tappedBin < static_cast<double>(fullStartBin)) tappedBin = static_cast<double>(fullStartBin);
@@ -849,8 +850,10 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
     auto frameStart = Clock::now();
     int64_t unpackNs = 0, fftNs = 0, magPassNs = 0, waterfallUpdateNs = 0;
 
-    constexpr int fftSize = 4096;
-    if (size < 2 * fftSize) return;
+    // One FFT window per call (stereo shorts); its size follows the sample rate (fftSizeForRate).
+    const int fftSize = size / 2;
+    if (fftSize < 2 || (fftSize & (fftSize - 1)) != 0) return;
+    const int hop = fftSize / 2;
 
     // Copy straight into a reused native buffer (no pinning, no extra Java-side copy).
     thread_local std::vector<jshort> samples;
@@ -876,7 +879,7 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
     if (cwRunning) {
         if (!cwWasRunning) g_cwDecoder.reset();
         g_cwDecoder.configure(config.sampleRate, config.adjustableMarkerFrequencyHz);
-        g_cwDecoder.process(&real[fftSize - kHopSize], &imag[fftSize - kHopSize], kHopSize);
+        g_cwDecoder.process(&real[fftSize - hop], &imag[fftSize - hop], hop);
     }
     cwWasRunning = cwRunning;
 
@@ -886,7 +889,7 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
         if (!rttyWasRunning) g_rttyDecoder.reset();
         g_rttyDecoder.configure(config.sampleRate, config.adjustableMarkerFrequencyHz, config.rttyBaud,
                                 config.rttyShiftHz, config.rttyInvert);
-        g_rttyDecoder.process(&real[fftSize - kHopSize], &imag[fftSize - kHopSize], kHopSize);
+        g_rttyDecoder.process(&real[fftSize - hop], &imag[fftSize - hop], hop);
     }
     rttyWasRunning = rttyRunning;
 
@@ -895,7 +898,7 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
     if (wefaxRunning) {
         if (!wefaxWasRunning) g_wefaxDecoder.resetDsp();
         g_wefaxDecoder.configure(config.sampleRate, config.adjustableMarkerFrequencyHz);
-        g_wefaxDecoder.process(&real[fftSize - kHopSize], &imag[fftSize - kHopSize], kHopSize);
+        g_wefaxDecoder.process(&real[fftSize - hop], &imag[fftSize - hop], hop);
     }
     wefaxWasRunning = wefaxRunning;
 
@@ -975,7 +978,7 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
         auto now = Clock::now();
         if (emaRate != config.sampleRate || emaIntervalSec <= 0.0) {
             emaRate = config.sampleRate;
-            emaIntervalSec = config.sampleRate > 0 ? static_cast<double>(kHopSize) / config.sampleRate : 0.02;
+            emaIntervalSec = config.sampleRate > 0 ? static_cast<double>(hop) / config.sampleRate : 0.02;
         } else {
             double dt = std::chrono::duration<double>(now - lastLineTime).count();
             if (dt > 0.0 && dt < 0.5) {
@@ -1091,7 +1094,7 @@ bool sameOverlayConfig(const RenderConfigSnapshot& a, const RenderConfigSnapshot
 
 // Draws the frequency scale, the demod marker and the adjustable marker into `dest`.
 void drawOverlayMarks(uint32_t* dest, int width, int height, const RenderConfigSnapshot& config) {
-    constexpr int kFftSize = 4096;
+    const int kFftSize = fftSizeForRate(config.sampleRate);
     SpectrumSpan scaleSpan = computeSpectrumSpan(
         kFftSize, config.sampleRate, config.zoom, config.zoomHasCustomCenter, config.zoomCenterHz);
     double binHz = static_cast<double>(config.sampleRate) / static_cast<double>(kFftSize);
@@ -1408,13 +1411,13 @@ Java_hu_ha8mz_belkarx_MainActivity_wefaxSetLineStart(JNIEnv*, jobject, jint gene
 // APT tone (Hz), IOC, recorded tenths of a second.
 extern "C" JNIEXPORT void JNICALL
 Java_hu_ha8mz_belkarx_MainActivity_wefaxGetStatus(JNIEnv* env, jobject, jintArray out) {
-    if (out == nullptr || env->GetArrayLength(out) < 8) return;
+    if (out == nullptr || env->GetArrayLength(out) < 9) return;
     g_wefaxDecoder.service();
     WefaxStatus status = g_wefaxDecoder.status();
-    jint values[8] = {static_cast<jint>(status.state), status.phasing, status.lines, status.width,
+    jint values[9] = {static_cast<jint>(status.state), status.phasing, status.lines, status.width,
                       status.generation, status.aptTone, status.ioc,
-                      static_cast<jint>(std::lround(status.seconds * 10.0f))};
-    env->SetIntArrayRegion(out, 0, 8, values);
+                      static_cast<jint>(std::lround(status.seconds * 10.0f)), status.stopTones};
+    env->SetIntArrayRegion(out, 0, 9, values);
 }
 
 // Copies finished image lines from `firstLine` on (width bytes each, 0 = black) into `out`.
@@ -1446,7 +1449,7 @@ Java_hu_ha8mz_belkarx_MainActivity_setOverlayBottomInset(JNIEnv*, jobject, jint 
 // the center whose two tones (center +- shift/2) hold the most power, with the power read from
 // the smoothed spectrum by linear interpolation between bins.
 static jboolean snapMarkerToRttyPair(double markerHz, int sampleRate, double shiftHz) {
-    constexpr int kFftSize = 4096;
+    const int kFftSize = fftSizeForRate(sampleRate);
     constexpr double kSearchHz = 150.0;
     constexpr double kStepHz = 2.0;
     double binHz = static_cast<double>(sampleRate) / kFftSize;
@@ -1454,11 +1457,11 @@ static jboolean snapMarkerToRttyPair(double markerHz, int sampleRate, double shi
     {
         std::lock_guard<std::mutex> snapLock(g_snapMutex);
         if (g_snapPower.size() != static_cast<size_t>(kFftSize)) return JNI_FALSE;
-        auto powerAt = [binHz](double hz) {
+        auto powerAt = [binHz, kFftSize](double hz) {
             double bin = hz / binHz;
             double base = std::floor(bin);
             double frac = bin - base;
-            auto at = [](long logicalBin) {
+            auto at = [kFftSize](long logicalBin) {
                 long index = ((logicalBin % kFftSize) + kFftSize) % kFftSize;
                 return static_cast<double>(g_snapPower[index]);
             };
@@ -1486,7 +1489,6 @@ static jboolean snapMarkerToRttyPair(double markerHz, int sampleRate, double shi
 // onto the center of the strongest mark/space pair. Returns false if there is no spectrum yet.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_hu_ha8mz_belkarx_MainActivity_snapMarkerToPeak(JNIEnv*, jobject) {
-    constexpr int kFftSize = 4096;
     constexpr double kSearchHz = 100.0;
     double markerHz;
     int sampleRate;
@@ -1501,6 +1503,7 @@ Java_hu_ha8mz_belkarx_MainActivity_snapMarkerToPeak(JNIEnv*, jobject) {
         shiftHz = rttyShiftHz;
     }
     if (rtty) return snapMarkerToRttyPair(markerHz, sampleRate, shiftHz);
+    const int kFftSize = fftSizeForRate(sampleRate);
     double binHz = static_cast<double>(sampleRate) / kFftSize;
     int center = static_cast<int>(std::lround(markerHz / binHz));
     int reach = std::max(1, static_cast<int>(std::ceil(kSearchHz / binHz)));
@@ -1509,7 +1512,7 @@ Java_hu_ha8mz_belkarx_MainActivity_snapMarkerToPeak(JNIEnv*, jobject) {
     {
         std::lock_guard<std::mutex> snapLock(g_snapMutex);
         if (g_snapPower.size() != static_cast<size_t>(kFftSize)) return JNI_FALSE;
-        auto powerAt = [](int logicalBin) {
+        auto powerAt = [kFftSize](int logicalBin) {
             int index = ((logicalBin % kFftSize) + kFftSize) % kFftSize;
             return g_snapPower[index];
         };

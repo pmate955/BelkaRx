@@ -1,5 +1,6 @@
 #include "DspHelpers.h"
 
+#include <algorithm>
 #include <cmath>
 
 void unpackIqSamples(const int16_t* interleavedIq, int fftSize, bool swapIq, std::vector<float>& real, std::vector<float>& imag) {
@@ -14,8 +15,17 @@ void unpackIqSamples(const int16_t* interleavedIq, int fftSize, bool swapIq, std
     }
 }
 
+int fftSizeForRate(int sampleRate) {
+    if (sampleRate >= 176400) return 4096;
+    if (sampleRate >= 88200) return 2048;
+    return 1024;
+}
+
 SpectrumSpan computeSpectrumSpan(int fftSize, int sampleRate, bool zoomEnabled, bool hasCustomZoomCenter, double customZoomCenterHz) {
-    int baseBins = fftSize / 4;
+    constexpr double kShownBandHz = 48000.0;
+    int baseBins = sampleRate > 0
+        ? std::min(fftSize, static_cast<int>(std::lround(fftSize * kShownBandHz / sampleRate)))
+        : fftSize / 4;
     int minLogicalBin = -(baseBins / 2);
     int maxLogicalBin = minLogicalBin + baseBins - 1;
     if (zoomEnabled) {
@@ -56,6 +66,9 @@ void computeLineMagnitudes(
     minMag = 1e9;
     maxMag = -1e9;
     double invSurfaceWidth = 1.0 / surfaceWidth;
+    // Levels as with the 4096-point FFT at 192 kHz, so Sensitivity and Contrast mean the same at
+    // every sample rate (a smaller FFT gives proportionally smaller bin amplitudes).
+    const double offsetDb = 120.0 + 20.0 * std::log10(4096.0 / fftSize);
 
     for (int x = 0; x < surfaceWidth; x++) {
         double logMag;
@@ -74,7 +87,7 @@ void computeLineMagnitudes(
             double magSq1 = real[shiftedBin1] * real[shiftedBin1] + imag[shiftedBin1] * imag[shiftedBin1];
             double magSq2 = real[shiftedBin2] * real[shiftedBin2] + imag[shiftedBin2] * imag[shiftedBin2];
             double interpMagSq = magSq1 * invFrac + magSq2 * frac;
-            logMag = 10.0 * log10(interpMagSq + 1e-12) + 120.0;
+            logMag = 10.0 * log10(interpMagSq + 1e-12) + offsetDb;
         } else {
             int binIdxInSpan = static_cast<int>((x * span.visibleBins) * invSurfaceWidth);
             int binIdx = span.startBin + binIdxInSpan;
@@ -82,7 +95,7 @@ void computeLineMagnitudes(
             if (shiftedBin >= fftSize) shiftedBin -= fftSize;
 
             double magSq = real[shiftedBin] * real[shiftedBin] + imag[shiftedBin] * imag[shiftedBin];
-            logMag = 10.0 * log10(magSq + 1e-12) + 120.0;
+            logMag = 10.0 * log10(magSq + 1e-12) + offsetDb;
         }
 
         outMagnitudes[x] = logMag;

@@ -22,6 +22,7 @@ struct WefaxStatus {
     int aptTone;     // APT tone heard right now: 0, 300, 450 or 675 (Hz)
     int ioc;         // index of cooperation in use (288 or 576; changed by an APT start tone)
     float seconds;   // recorded audio, seconds
+    int stopTones;   // recordings ended by the APT stop tone so far (for saving them automatically)
 };
 
 // WEFAX (HF radiofax) decoder working on the complex I/Q stream.
@@ -110,6 +111,7 @@ private:
     double blockSum_ = 0.0, blockSumSq_ = 0.0;
     int aptTone_ = 0;
     int startToneBlocks_ = 0;           // blocks since the start tone was detected
+    int stopTones_ = 0;                 // recordings ended by the stop tone
     std::vector<size_t> blockRawStart_; // raw size at the start of the recent blocks
 
     // Settings.

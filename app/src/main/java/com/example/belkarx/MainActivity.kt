@@ -8,6 +8,7 @@ import android.graphics.PixelFormat
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
@@ -89,7 +90,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var rttyShiftIndex = DEFAULT_RTTY_SHIFT_INDEX
     private val rttyBaudSegments = mutableListOf<TextView>()
     private val rttyShiftSegments = mutableListOf<TextView>()
-    private val wefaxStatus = IntArray(8)
+    private val wefaxStatus = IntArray(9)
+    private var wefaxStopTones = -1       // stop tone count last seen (-1: not polled yet)
+    private var wefaxAutoSavePending = false
+    private var wefaxAutoSaveLines = -1   // line count at the previous poll while waiting to save
+    /** Audio lost by the recorder since Start (overruns), estimated by [AudioGapMonitor]. */
+    @Volatile private var audioLostMs = 0.0
     private var wefaxLpmIndex = DEFAULT_WEFAX_LPM_INDEX
     private var wefaxIocIndex = DEFAULT_WEFAX_IOC_INDEX
     private val wefaxLpmSegments = mutableListOf<TextView>()
@@ -748,6 +754,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val aptTone = wefaxStatus[5]
         val ioc = wefaxStatus[6]
         val seconds = wefaxStatus[7] / 10
+        val stopTones = wefaxStatus[8]
 
         // New lines; the whole image again when it was rendered again (settings changed).
         val image = binding.wefaxImage
@@ -766,6 +773,24 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
             if (count == 0) break
             image.appendLines(wefaxRowBuffer, count)
+        }
+
+        // The APT stop tone ended a recording: save the image once it is complete (rendered again
+        // without the tone, all lines in the view, and no new lines since the previous poll).
+        if (wefaxStopTones >= 0 && stopTones != wefaxStopTones) {
+            wefaxAutoSavePending = true
+            wefaxAutoSaveLines = -1
+        }
+        wefaxStopTones = stopTones
+        if (wefaxAutoSavePending) {
+            when {
+                state != WEFAX_STATE_STOPPED -> wefaxAutoSavePending = false  // a new image started
+                lines > 0 && image.lineCount >= lines && lines == wefaxAutoSaveLines -> {
+                    wefaxAutoSavePending = false
+                    saveWefaxImage(automatic = true)
+                }
+                else -> wefaxAutoSaveLines = lines
+            }
         }
 
         // An APT start tone selects the IOC.
@@ -790,7 +815,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 "Receiving $duration · $lines lines$phasingText" + if (aptTone == 450) " · stop tone" else ""
             WEFAX_STATE_STOPPED -> "Stopped · $lines lines ($duration)"
             else -> if (binding.wefaxAutoToggle.isChecked) "Waiting for a start tone" else "Idle"
-        } + if (!isRecording.get() && recording) " · audio off" else ""
+        } + (if (!isRecording.get() && recording) " · audio off" else "") +
+            // Lost audio shifts the lines: worth knowing while receiving. Below ~20 ms the
+            // estimate is only the timestamps' jitter.
+            (if (recording && audioLostMs >= 20.0) String.format(Locale.US, " · %.0f ms audio lost", audioLostMs) else "")
         setTextIfChanged(binding.wefaxStatusText, statusText)
         image.hint = if (binding.wefaxAutoToggle.isChecked) {
             "Auto: the image starts on the APT start tone"
@@ -811,15 +839,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (view.text.toString() != text) view.text = text
     }
 
-    private fun saveWefaxImage() {
+    /** [automatic]: saved on the APT stop tone (no file picker on Android 9, only a hint). */
+    private fun saveWefaxImage(automatic: Boolean = false) {
         if (binding.wefaxImage.lineCount == 0) {
-            Toast.makeText(this, "No image yet", Toast.LENGTH_SHORT).show()
+            if (!automatic) Toast.makeText(this, "No image yet", Toast.LENGTH_SHORT).show()
             return
         }
         val writer = binding.wefaxImage.pngWriter()
         val name = saveFileName("FAX", "png")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveToPublicFolder(name, "image/png", Environment.DIRECTORY_PICTURES, "FAX image", writer)
+        } else if (automatic) {
+            Toast.makeText(this, "Image complete: tap Save to keep it", Toast.LENGTH_LONG).show()
         } else {
             // Android 9 has no app folder without a storage permission: let the user pick the place.
             pendingWefaxPng = writer
@@ -992,6 +1023,55 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         } catch (e: Exception) {
             Log.e("BelkaRx", "Saving ${output.mode} log failed: ${e.message}")
             Toast.makeText(this, "Could not save the ${output.mode} log", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * Estimates the audio the recorder dropped (overruns): the recorder's own frame counter
+     * ([AudioRecord.getTimestamp], extrapolated to now) minus the frames read is what waits in
+     * the buffer plus what was lost. Its smallest value in each second (when the buffer is
+     * nearly empty) is compared with the first seconds; growth is lost audio. Logged every
+     * minute, and shown in the WEFAX status line above 20 ms. Recording thread only.
+     */
+    private inner class AudioGapMonitor(private val recorder: AudioRecord, private val sampleRate: Int) {
+        private val timestamp = AudioTimestamp()
+        private var framesRead = 0L
+        private var reads = 0
+        private var windowMin = Double.MAX_VALUE
+        private var windowStartNs = System.nanoTime()
+        private var windows = 0
+        private var baseline = Double.MAX_VALUE
+        private var lastLogNs = System.nanoTime()
+
+        fun onRead(frames: Int) {
+            framesRead += frames
+            if (++reads % 16 != 0 || sampleRate <= 0) return  // a few checks per second are enough
+            if (recorder.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) return
+            val now = System.nanoTime()
+            val captured = timestamp.framePosition + (now - timestamp.nanoTime) * sampleRate / 1e9
+            windowMin = minOf(windowMin, captured - framesRead)
+            if (now - windowStartNs < 1_000_000_000L) return
+            // One second done. The first 3 set the baseline (the timestamp's own offset).
+            windows++
+            if (windows <= 3) {
+                baseline = minOf(baseline, windowMin)
+            } else {
+                val lost = maxOf(0.0, windowMin - baseline) * 1000.0 / sampleRate
+                audioLostMs = lost
+                if (now - lastLogNs >= 60_000_000_000L) {
+                    lastLogNs = now
+                    val seconds = framesRead.toDouble() / sampleRate
+                    Log.i(
+                        "BelkaRx",
+                        String.format(
+                            Locale.US, "Audio check: %.1f ms lost in %.0f s (%.0f ppm)",
+                            lost, seconds, lost / 1000.0 / seconds * 1e6,
+                        ),
+                    )
+                }
+            }
+            windowMin = Double.MAX_VALUE
+            windowStartNs = now
         }
     }
 
@@ -1563,7 +1643,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
      */
     private fun tryAudioRecordUnprocessed(): Boolean {
         return try {
-            val sampleRate = 192000
+            // 48 kHz: the Belka's I/Q band, and the native rate of common USB sound cards. A
+            // higher rate is only resampled by Android and costs 4x the processing; the waterfall
+            // looks the same (fftSizeFor keeps the bin width and the line rate).
+            val sampleRate = 48000
             val channelConfig = AudioFormat.CHANNEL_IN_STEREO
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
             
@@ -1574,10 +1657,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 return false
             }
 
-            // Room for 4 FFT windows (~85 ms at 192 kHz), so a late read never overruns
-            // the recorder and drops samples.
-            val fftWindowBytes = FFT_SIZE * 2 /* channels */ * 2 /* bytes */
-            val recordBufferBytes = maxOf(bufferSize * 2, fftWindowBytes * 4)
+            // Half a second of room, so a late read (a slow frame, garbage collection) never
+            // overruns the recorder: lost samples shift the WEFAX lines and break the decoders.
+            val fftWindowBytes = fftSizeFor(sampleRate) * 2 /* channels */ * 2 /* bytes */
+            val halfSecondBytes = sampleRate / 2 * 2 /* channels */ * 2 /* bytes */
+            val recordBufferBytes = maxOf(bufferSize * 2, fftWindowBytes * 4, halfSecondBytes)
             Log.i("BelkaRx", "Attempting AudioRecord with UNPROCESSED source: minBufferSize=$bufferSize, using $recordBufferBytes")
 
             // Try to create AudioRecord with UNPROCESSED source (API 24+)
@@ -1682,17 +1766,26 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
      */
     private fun processAudioViaAudioRecord(recorder: AudioRecord, minBufferSize: Int) {
         Log.i("BelkaRx", "AudioRecord processing thread started (minBufferSize=$minBufferSize bytes)")
-        
-        // Small reads (1024 stereo frames, ~5 ms at 192 kHz) keep data flowing steadily instead of
-        // blocking for a whole FFT window at a time.
-        val readChunkShorts = READ_CHUNK_FRAMES * 2
+        // Audio priority: the reads must keep up, or the recorder drops samples.
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (e: Exception) {
+            Log.w("BelkaRx", "Could not raise the audio thread priority: ${e.message}")
+        }
+        val sampleRate = recorder.sampleRate
+        val gapMonitor = AudioGapMonitor(recorder, sampleRate)
+        audioLostMs = 0.0
+
+        // Small reads (~5 ms) keep data flowing steadily instead of blocking for a whole FFT
+        // window at a time.
+        val readChunkShorts = maxOf(64, sampleRate / 187) * 2
         val shortBuf = ShortArray(readChunkShorts)
         Log.i("BelkaRx", "AudioRecord read chunk: $readChunkShorts shorts (${readChunkShorts * 2} bytes)")
 
-        // Sliding FFT window with 50% overlap: a line is processed every HOP_SIZE frames.
-        // Must match kHopSize in native-lib.cpp.
-        val windowShorts = FFT_SIZE * 2
-        val keepShorts = (FFT_SIZE - HOP_SIZE) * 2
+        // Sliding FFT window with 50% overlap: a line is processed every half window (10.7 ms).
+        val fftSize = fftSizeFor(sampleRate)
+        val windowShorts = fftSize * 2
+        val keepShorts = (fftSize - fftSize / 2) * 2
         val outputBuf = ShortArray(windowShorts)
         var outputIdx = 0
         var read: Int
@@ -1730,6 +1823,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 if (readCount == 1) {
                     Log.i("BelkaRx", "First read from AudioRecord: $read shorts")
                 }
+                gapMonitor.onRead(read / 2)
 
                 if (surface == null) {
                     Log.w("BelkaRx", "Surface is null, skipping processing")
@@ -2018,9 +2112,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     companion object {
         /** Folder inside Pictures (FAX images) and Documents (CW / RTTY logs) for saved files. */
         private const val SAVE_FOLDER = "BelkaRx"
-        private const val FFT_SIZE = 4096          // stereo frames per FFT window
-        private const val HOP_SIZE = 2048          // 50% overlap; must match kHopSize in native-lib.cpp
-        private const val READ_CHUNK_FRAMES = 1024 // stereo frames per AudioRecord.read()
+        /**
+         * Stereo frames per FFT window: the same bin width (46.875 Hz) and line rate at 48, 96 and
+         * 192 kHz. Must match fftSizeForRate in DspHelpers.cpp.
+         */
+        private fun fftSizeFor(sampleRate: Int) = when {
+            sampleRate >= 176400 -> 4096
+            sampleRate >= 88200 -> 2048
+            else -> 1024
+        }
 
         private val COLOR_SCALE_NAMES = arrayOf(
             "Classic Rainbow", "Light Blue", "Grayscale", "Cool-Hot", "Green Phosphor", "LCD",
