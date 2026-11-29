@@ -2,6 +2,7 @@ package hu.ha8mz.belkarx
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.PixelFormat
 import android.media.AudioFormat
@@ -10,10 +11,12 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
+import android.provider.MediaStore
 import android.content.res.Configuration
 import android.util.Log
 import android.view.Choreographer
@@ -359,12 +362,24 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Log.d("BelkaRx", "WEFAX decoder changed: $isChecked")
         }
 
+        // The panels sit on the waterfall: touches on their background must not reach it (and
+        // move the marker). Their own controls still get the touches first.
+        for (panel in listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel)) {
+            panel.setOnTouchListener { view, event ->
+                if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
+                true
+            }
+        }
         binding.cwPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
         binding.rttyPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
         binding.wefaxPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
+        setupResizeHandles()
         // The waterfall's height (controls shown or hidden, rotation) caps the WEFAX panel.
         binding.waterfallSurface.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (bottom - top != oldBottom - oldTop) binding.waterfallSurface.post { updateWefaxPanelHeight() }
+            if (bottom - top != oldBottom - oldTop) binding.waterfallSurface.post {
+                updateWefaxPanelHeight()
+                applyTextStripHeights()
+            }
         }
 
         binding.cwScope.source = { levels, total -> cwGetScope(levels, total) }
@@ -481,6 +496,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         setCwEnabled(enabled)
         updateMarkerToggleEnabled()
         binding.cwPanel.visibility = if (enabled) View.VISIBLE else View.GONE
+        // Once laid out, keep the panel within the waterfall.
+        if (enabled) binding.cwPanel.post { applyTextStripHeights() }
         binding.cwScope.running = enabled
         updateOverlayInset()
         cwPollHandler.removeCallbacks(cwPollRunnable)
@@ -517,6 +534,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         setRttyEnabled(enabled)
         updateMarkerToggleEnabled()
         binding.rttyPanel.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled) binding.rttyPanel.post { applyTextStripHeights() }
         binding.rttyScope.running = enabled
         updateOverlayInset()
         cwPollHandler.removeCallbacks(rttyPollRunnable)
@@ -590,6 +608,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         setWefaxEnabled(enabled)
         updateMarkerToggleEnabled()
         binding.wefaxPanel.visibility = if (enabled) View.VISIBLE else View.GONE
+        // The landscape height depends on the measured controls: set it again after layout.
+        if (enabled) binding.wefaxPanel.post { updateWefaxPanelHeight() }
         updateOverlayInset()
         cwPollHandler.removeCallbacks(wefaxPollRunnable)
         if (enabled) {
@@ -796,9 +816,70 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Toast.makeText(this, "No image yet", Toast.LENGTH_SHORT).show()
             return
         }
-        pendingWefaxPng = binding.wefaxImage.pngWriter()
+        val writer = binding.wefaxImage.pngWriter()
+        val name = saveFileName("FAX", "png")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveToPublicFolder(name, "image/png", Environment.DIRECTORY_PICTURES, "FAX image", writer)
+        } else {
+            // Android 9 has no app folder without a storage permission: let the user pick the place.
+            pendingWefaxPng = writer
+            saveWefaxLauncher.launch(name)
+        }
+    }
+
+    /** File name of a saved image or log: app, mode (FAX / CW / RTTY), date and time. */
+    private fun saveFileName(mode: String, extension: String): String {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        saveWefaxLauncher.launch("BelkaRx-WEFAX-$stamp.png")
+        return "BelkaRx-$mode-$stamp.$extension"
+    }
+
+    /**
+     * Saves without asking into the shared "<directory>/BelkaRx" folder (Pictures for images,
+     * Documents for logs), where file managers and the gallery find it. Writes off the UI thread;
+     * a toast tells where the file went.
+     */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun saveToPublicFolder(
+        name: String, mimeType: String, directory: String, what: String,
+        write: (java.io.OutputStream) -> Unit,
+    ) {
+        val folder = "$directory/$SAVE_FOLDER"
+        val resolver = contentResolver
+        Thread {
+            val collection = if (mimeType.startsWith("image/")) {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)  // hidden from other apps until written
+            }
+            var uri: Uri? = null
+            val ok = try {
+                val inserted = resolver.insert(collection, values)
+                    ?: throw java.io.IOException("MediaStore refused $name")
+                uri = inserted
+                resolver.openOutputStream(inserted)?.use { write(it) }
+                    ?: throw java.io.IOException("No output stream for $name")
+                resolver.update(inserted, ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }, null, null)
+                true
+            } catch (e: Exception) {
+                Log.e("BelkaRx", "Saving $name failed: ${e.message}")
+                uri?.let { runCatching { resolver.delete(it, null, null) } }
+                false
+            }
+            runOnUiThread {
+                Toast.makeText(
+                    this, if (ok) "$what saved to $folder" else "Could not save the $what",
+                    if (ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+                ).show()
+            }
+        }.start()
     }
 
     private fun writeWefaxPng(uri: Uri, writer: (java.io.OutputStream) -> Unit) {
@@ -882,20 +963,29 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Toast.makeText(this, "Nothing decoded yet", Toast.LENGTH_SHORT).show()
             return
         }
-        pendingSaveOutput = output
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        saveLogLauncher.launch("BelkaRx-${output.mode}-$stamp.txt")
+        val name = saveFileName(output.mode, "txt")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val content = logContent(output).toByteArray(Charsets.UTF_8)
+            saveToPublicFolder(name, "text/plain", Environment.DIRECTORY_DOCUMENTS, "${output.mode} log") {
+                it.write(content)
+            }
+        } else {
+            pendingSaveOutput = output
+            saveLogLauncher.launch(name)
+        }
+    }
+
+    private fun logContent(output: DecoderText) = buildString {
+        append("BelkaRx ${output.mode} log\n")
+        append("Saved: ").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())).append('\n')
+        append(output.details())
+        append('\n')
+        append(output.log)
+        append('\n')
     }
 
     private fun writeLog(uri: Uri, output: DecoderText) {
-        val content = buildString {
-            append("BelkaRx ${output.mode} log\n")
-            append("Saved: ").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())).append('\n')
-            append(output.details())
-            append('\n')
-            append(output.log)
-            append('\n')
-        }
+        val content = logContent(output)
         try {
             contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
             Toast.makeText(this, "${output.mode} log saved", Toast.LENGTH_SHORT).show()
@@ -988,24 +1078,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun updateLayoutForOrientation(orientation: Int) {
-        // Decoder text strips: 3 lines in portrait, 2 in landscape where height is short.
         val landscape = orientation == Configuration.ORIENTATION_LANDSCAPE
-        // CW text scrolls: 3 visible lines in portrait, 2 in landscape.
-        binding.cwTextScroll.layoutParams = binding.cwTextScroll.layoutParams.apply {
-            height = binding.cwText.lineHeight * (if (landscape) 2 else 3)
-        }
+        // Decoder text strips: the height set with the drag bar, or a few lines by default.
+        applyTextStripHeights()
         binding.cwScope.layoutParams = binding.cwScope.layoutParams.apply {
             height = dp(if (landscape) 88 else 140)
-        }
-        // RTTY text scrolls: 6 visible lines in portrait, 2 in landscape.
-        binding.rttyTextScroll.layoutParams = binding.rttyTextScroll.layoutParams.apply {
-            height = binding.rttyText.lineHeight * (if (landscape) 2 else 6)
         }
         binding.rttyScope.layoutParams = binding.rttyScope.layoutParams.apply {
             height = dp(if (landscape) 88 else 140)
         }
         arrangeDecoderBar(landscape)
         updateWefaxPanelHeight()
+        arrangeWefaxSliderRows(landscape)
         // RTTY settings: captions above the choices in portrait, beside them in landscape.
         for (group in listOf(binding.rttyBaudGroup, binding.rttyShiftGroup)) {
             group.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -1106,6 +1190,33 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         distributeEvenly(binding.spectrumOptionsContainer)
     }
 
+    /**
+     * WEFAX Slant and Shift: one above the other in portrait; side by side in landscape, where the
+     * waterfall is short, with Auto and Invert moved to the end of the line.
+     */
+    private fun arrangeWefaxSliderRows(landscape: Boolean) {
+        val rows = binding.wefaxSliderRows
+        val slantRow = binding.wefaxSlantRow
+        val shiftRow = binding.wefaxShiftRow
+        rows.orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        slantRow.layoutParams = if (landscape) {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        } else {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        shiftRow.layoutParams = if (landscape) {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) }
+        } else {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val target = if (landscape) shiftRow else slantRow
+        for (toggle in listOf(binding.wefaxAutoToggle, binding.wefaxInvertToggle)) {
+            if (toggle.parent === target) continue
+            (toggle.parent as? ViewGroup)?.removeView(toggle)
+            target.addView(toggle)
+        }
+    }
+
     /** AM, USB, LSB items of the bottom bar, in [demodModeLabels] order. */
     private fun demodItems() = listOf(binding.demodAmItem, binding.demodUsbItem, binding.demodLsbItem)
 
@@ -1182,19 +1293,170 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /**
-     * WEFAX panel: half the screen in portrait, most of it in landscape (the image needs room),
-     * but never taller than the waterfall it covers (between the top controls and the decoder bar).
+     * The bars at the top of the decoder panels. WEFAX: dragging sets the panel's height, kept as
+     * a share of the waterfall. CW and RTTY: dragging sets the height of the text, kept in dp.
+     * Each is remembered separately for portrait and landscape.
+     */
+    private fun setupResizeHandles() {
+        setupResizeHandle(
+            binding.wefaxResizeHandle,
+            startHeight = { binding.wefaxPanel.height },
+            resize = { setWefaxPanelHeight(clampWefaxPanelHeight(it)) },
+        ) {
+            val available = binding.waterfallSurface.height
+            if (available > 0) {
+                val share = binding.wefaxPanel.layoutParams.height.toFloat() / available
+                prefs.edit().putFloat(orientationKey("wefaxPanelShare"), share).apply()
+            }
+        }
+        for ((handle, panel, scroll, key) in textStrips()) {
+            setupResizeHandle(
+                handle,
+                startHeight = { scroll.height },
+                resize = { setTextStripHeight(panel, scroll, it) },
+            ) {
+                val heightDp = scroll.layoutParams.height / resources.displayMetrics.density
+                prefs.edit().putFloat(orientationKey(key), heightDp).apply()
+            }
+        }
+    }
+
+    /** Dragging [handle] up by some amount asks [resize] for that much more height; [done] on release. */
+    private fun setupResizeHandle(
+        handle: View, startHeight: () -> Int, resize: (Int) -> Unit, done: () -> Unit,
+    ) {
+        var startRawY = 0f
+        var start = 0
+        handle.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startRawY = event.rawY
+                    start = startHeight()
+                    view.parent.requestDisallowInterceptTouchEvent(true)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    // The panels grow from the decoder bar upwards: dragging up makes them taller.
+                    resize(start - (event.rawY - startRawY).toInt())
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        done()
+                        view.performClick()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** Preference key of a per-orientation size. */
+    private fun orientationKey(name: String): String {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return name + if (landscape) "Landscape" else "Portrait"
+    }
+
+    private data class TextStrip(val handle: View, val panel: View, val scroll: ScrollView, val key: String)
+
+    private fun textStrips() = listOf(
+        TextStrip(binding.cwResizeHandle, binding.cwPanel, binding.cwTextScroll, "cwTextHeightDp"),
+        TextStrip(binding.rttyResizeHandle, binding.rttyPanel, binding.rttyTextScroll, "rttyTextHeightDp"),
+    )
+
+    /**
+     * CW and RTTY text heights: as set with the drag bar, or by default 3 (CW) / 6 (RTTY) lines in
+     * portrait and 2 in landscape, where height is short.
+     */
+    private fun applyTextStripHeights() {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        for ((_, panel, scroll, key) in textStrips()) {
+            val savedDp = prefs.getFloat(orientationKey(key), 0f)
+            val lines = when {
+                landscape -> 2
+                scroll === binding.rttyTextScroll -> 6
+                else -> 3
+            }
+            val height = if (savedDp > 0f) dp(savedDp.toInt()) else stripLineHeight(scroll) * lines
+            setTextStripHeight(panel, scroll, height)
+        }
+    }
+
+    private fun stripLineHeight(scroll: ScrollView) = (scroll.getChildAt(0) as TextView).lineHeight
+
+    /**
+     * At least one line of text; the panel at most as tall as the waterfall it covers (known only
+     * while the panel is shown).
+     */
+    private fun setTextStripHeight(panel: View, scroll: ScrollView, height: Int) {
+        val line = stripLineHeight(scroll)
+        var h = maxOf(height, line)
+        val available = binding.waterfallSurface.height
+        if (available > 0 && panel.height > 0 && scroll.height > 0) {
+            val rest = panel.height - scroll.height
+            h = minOf(h, maxOf(line, available - rest))
+        }
+        val params = scroll.layoutParams
+        if (params.height != h) {
+            params.height = h
+            scroll.layoutParams = params
+        }
+    }
+
+    /** Between the controls with a strip of the image and the whole waterfall. */
+    private fun clampWefaxPanelHeight(height: Int): Int {
+        val available = binding.waterfallSurface.height
+        val min = wefaxControlsHeight() + dp(32)
+        return if (available > 0) height.coerceIn(minOf(min, available), available) else maxOf(height, min)
+    }
+
+    private fun setWefaxPanelHeight(height: Int) {
+        val params = binding.wefaxPanel.layoutParams
+        if (params.height != height) {
+            params.height = height
+            binding.wefaxPanel.layoutParams = params
+        }
+    }
+
+    /**
+     * WEFAX panel: the height set with its drag bar, as a share of the waterfall. Until it has
+     * been set: half the screen in portrait; in landscape, where the waterfall is short, at most
+     * 60% of it unless the controls and a strip of the image need more. Never taller than the
+     * waterfall it covers (between the top controls and the decoder bar).
      */
     private fun updateWefaxPanelHeight() {
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        var height = (resources.displayMetrics.heightPixels * (if (landscape) 0.75f else 0.5f)).toInt()
         val available = binding.waterfallSurface.height
+        val share = prefs.getFloat(orientationKey("wefaxPanelShare"), 0f)
+        if (share > 0f && available > 0) {
+            setWefaxPanelHeight(clampWefaxPanelHeight((available * share).toInt()))
+            return
+        }
+        var height = if (landscape && available > 0) {
+            maxOf((available * 0.6f).toInt(), wefaxControlsHeight() + dp(56))
+        } else {
+            (resources.displayMetrics.heightPixels * 0.5f).toInt()
+        }
         if (available > 0) height = minOf(height, available)
         val params = binding.wefaxPanel.layoutParams
         if (params.height != height) {
             params.height = height
             binding.wefaxPanel.layoutParams = params
         }
+    }
+
+    /** Height of the WEFAX panel without the image: padding and the rows of controls. */
+    private fun wefaxControlsHeight(): Int {
+        val panel = binding.wefaxPanel
+        var height = panel.paddingTop + panel.paddingBottom
+        for (i in 0 until panel.childCount) {
+            val child = panel.getChildAt(i)
+            if (child === binding.wefaxImage || child.visibility == View.GONE) continue
+            val params = child.layoutParams as? ViewGroup.MarginLayoutParams
+            height += child.measuredHeight + (params?.topMargin ?: 0) + (params?.bottomMargin ?: 0)
+        }
+        return height
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -1284,16 +1546,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // the built-in microphone. (There used to be a device list, but it never changed the route.)
         if (!checkPermission()) return
 
-        binding.statusText.text = "Status: Starting AudioRecord UNPROCESSED capture..."
-        
         try {
             if (!tryAudioRecordUnprocessed()) {
-                binding.statusText.text = "Status: Error - Failed to start AudioRecord UNPROCESSED"
+                Toast.makeText(this, "Could not start the audio capture", Toast.LENGTH_LONG).show()
                 Log.e("BelkaRx", "Failed to start AudioRecord UNPROCESSED")
                 return
             }
         } catch (e: Exception) {
-            binding.statusText.text = "Status: Crash - ${e.message}"
+            Toast.makeText(this, "Could not start the audio capture: ${e.message}", Toast.LENGTH_LONG).show()
             Log.e("BelkaRx", "startRecording crash: ${e.message}", e)
         }
     }
@@ -1402,10 +1662,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val rawInputSupported =
                 audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
             Log.i("BelkaRx", "UNPROCESSED audio source supported: $rawInputSupported")
-            binding.statusText.text = if (rawInputSupported) {
-                "Status: AudioRecord Stereo UNPROCESSED @ ${sampleRate/1000}k"
-            } else {
-                "Status: AudioRecord Stereo @ ${sampleRate/1000}k (raw input not supported, AGC may apply)"
+            if (!rawInputSupported) {
+                Toast.makeText(this, "Raw input not supported, AGC may apply", Toast.LENGTH_LONG).show()
             }
             Log.i("BelkaRx", "AudioRecord started successfully with UNPROCESSED source at $sampleRate Hz")
             true
@@ -1654,7 +1912,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         audioRecord = null
         // stopService(Intent(this, SdrService::class.java))
         binding.startStopButton.isChecked = false
-        binding.statusText.text = "Status: Idle"
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -1759,6 +2016,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     companion object {
+        /** Folder inside Pictures (FAX images) and Documents (CW / RTTY logs) for saved files. */
+        private const val SAVE_FOLDER = "BelkaRx"
         private const val FFT_SIZE = 4096          // stereo frames per FFT window
         private const val HOP_SIZE = 2048          // 50% overlap; must match kHopSize in native-lib.cpp
         private const val READ_CHUNK_FRAMES = 1024 // stereo frames per AudioRecord.read()

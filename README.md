@@ -32,7 +32,7 @@ All settings are remembered between sessions.
 1. Connect a USB OTG adapter to the phone and plug in the USB sound card.
 2. Connect the Belka SDR's I/Q (or line) output to the sound card's stereo input (line in or mic).
 3. Start BelkaRx and allow audio recording when asked. It is needed to read the I/Q signal.
-4. Tap **Start**. The status line shows the capture format and the sample rate.
+4. Tap **Start**.
 5. Adjust **Sensitivity** and **Contrast** until the signals stand out from the noise.
 
 There is no input selector: the audio is captured from the input Android selects. When a USB sound card is plugged in, that is the sound card. Otherwise it is the built-in microphone.
@@ -69,7 +69,8 @@ While CW is on, the marker cannot be turned off: the **Marker** button is disabl
   * Lower it if a weak signal is not decoded.
 * **Key indicator and WPM:** the dot is bright green while the tone is keyed, dark green while a signal is present, and grey otherwise. Below it is the estimated speed.
 * **Text:** 3 lines (2 in landscape) of the decoded text. Swipe up and down to scroll back (about 10,000 characters are kept). While you read further up, new text does not move the view; scroll back to the bottom and it follows the newest text again. Prosigns appear as `<SK>`, and characters that could not be decoded as `*`.
-* **Clear** empties the text. **Save** writes the whole log to a text file. The Android file picker lets you choose where to save it, so no storage permission is needed. Each transmission starts on a new line with a `[HH:mm:ss]` timestamp, after a pause of at least 10 seconds.
+* **Clear** empties the text. **Save** writes the whole log to a text file in the *Documents/BelkaRx* folder, named after the mode, date and time (for example `BelkaRx-CW-20261129-143005.txt`). No storage permission is needed. On Android 9 the file picker opens instead, to choose where to save it. Each transmission starts on a new line with a `[HH:mm:ss]` timestamp, after a pause of at least 10 seconds.
+* Drag the bar at the top of the strip up or down to show more or fewer lines of text. The height is remembered, separately for portrait and landscape.
 
 The CW mode, AUTO, and the manual squelch value are remembered between sessions.
 
@@ -78,7 +79,7 @@ The CW mode, AUTO, and the manual squelch value are remembered between sessions.
 * Signals about 10 dB above the noise (in the 100 Hz channel) decode reliably. Weaker ones produce errors.
 * Fading (QSB) is followed, but in deep fades the signal drops below the squelch and characters are lost.
 * There is no automatic frequency tracking. If the signal drifts, drag the marker again.
-* If the status line shows *"raw input not supported, AGC may apply"*, the phone does not provide an unprocessed audio input. Android's automatic gain control can then raise the noise after each strong signal, which makes decoding harder.
+* If the message *"Raw input not supported, AGC may apply"* appears after **Start**, the phone does not provide an unprocessed audio input. Android's automatic gain control can then raise the noise after each strong signal, which makes decoding harder.
 
 ## RTTY Decoder
 
@@ -130,5 +131,5 @@ The RTTY mode, baud rate, shift and Invert are remembered between sessions.
 * Built with Android Studio, in Kotlin.
 * Native Processing (C/C++): FFT (Fast Fourier Transform) calculations and the CW and RTTY decoders.
 * Rendering: the waterfall is drawn with OpenGL ES 3 on a dedicated render thread, scrolling smoothly at the display refresh rate.
-* Audio capture: Android AudioRecord with the UNPROCESSED source, stereo 16-bit, at 192 kHz (the actual rate depends on the hardware). If the phone has no unprocessed input, the status line says so, because Android's automatic gain control may then alter the signal.
+* Audio capture: Android AudioRecord with the UNPROCESSED source, stereo 16-bit, at 192 kHz (the actual rate depends on the hardware). If the phone has no unprocessed input, a message says so, because Android's automatic gain control may then alter the signal.
 * Minimum Android version: 9 (API 28).

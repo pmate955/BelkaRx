@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Drag handle at the top of a decoder sheet: a short bar in the middle of a wider touch strip. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <color android:color="@android:color/transparent" />
+    </item>
+    <item
+        android:width="44dp"
+        android:height="5dp"
+        android:gravity="center">
+        <shape android:shape="rectangle">
+            <corners android:radius="2.5dp" />
+            <solid android:color="#80FFFFFF" />
+        </shape>
+    </item>
+</layer-list>
