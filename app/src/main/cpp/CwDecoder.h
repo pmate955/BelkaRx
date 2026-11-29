@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "MorseViterbi.h"
+
 struct CwStatus {
     float wpm;        // 0 until the speed is known
     float snrDb;      // mark level over noise level
@@ -26,6 +28,10 @@ struct CwStatus {
 //   -> envelope -> adaptive threshold with hysteresis and debounce
 //   -> mark/space timing -> dots and dashes -> characters.
 //
+// The text comes from MorseViterbi (soft decisions: each envelope sample's likelihood of key
+// down vs key up, decoded as whole elements and characters). The threshold path above still
+// runs: it measures the speed and the levels, and drives the level graph and the indicators.
+//
 // The dot length is estimated continuously from the recent marks (two clusters: dots and
 // dashes) and, when only one kind of element was seen, from the gaps inside characters.
 class CwDecoder {
@@ -37,6 +43,8 @@ public:
 
     // Any thread.
     std::string takeText();
+    // Text from the soft decoder (default) or from the threshold decisions (for comparison).
+    void setSoftDecoding(bool enabled) { softDecoding_ = enabled; }
     CwStatus status() const;
     // Squelch: the tone must reach this many dB above the noise floor to be decoded.
     void setThresholdDb(float db);
@@ -78,6 +86,8 @@ private:
     float shortSpaceEstimate() const;
     void emitChar();
     void emitText(const std::string& text);
+    void emitHard(const std::string& text);
+    float keyLikelihood(float e) const;
 
     int sampleRate_ = 0;
     double toneHz_ = 0.0;
@@ -133,6 +143,13 @@ private:
     std::vector<int> spaces_;
     float ditSamples_ = 30.0f;  // 60 ms at 500 Hz = 20 WPM
     bool ditKnown_ = false;
+
+    // Soft decoding.
+    bool softDecoding_ = true;
+    MorseViterbi viterbi_;
+    int matchLen_ = 1;          // matched filter length in use (samples)
+    float markPower_ = 0.0f;    // mean square envelope while keyed (tone plus noise)
+    std::string softText_;
 
     mutable std::mutex textMutex_;
     std::string pending_;

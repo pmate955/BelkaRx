@@ -8,11 +8,13 @@
 // fading. Each SNR point is the mean of several random texts.
 //
 // Build and run: tools/cwbench/run_on_phone.sh (cross-compiled with the NDK, run over adb).
+// Environment: CW_HARD=1 decodes with the threshold decisions instead of the soft decoder.
 // Usage: cw_bench [seeds] [scenario-filter]   or   cw_bench -v <scenario> <snrDb> [seed] (prints the text)
 #include "CwDecoder.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -110,7 +112,7 @@ std::vector<std::pair<double, double>> keying(const std::string& text, const Sce
         }
         t += len(3.0);
     }
-    endSec = t + 2.0;
+    endSec = t + 8.0;  // the soft decoder commits the text a few characters late
     return marks;
 }
 
@@ -136,6 +138,7 @@ std::string withoutSpaces(const std::string& s) {
 struct RunResult {
     std::string sent, decoded;
     double cer;
+    double cpuShare = 0.0;  // decoder time / audio time
 };
 
 RunResult runOnce(const Scenario& sc, double snrDb, unsigned seed, bool trace = false) {
@@ -154,6 +157,7 @@ RunResult runOnce(const Scenario& sc, double snrDb, unsigned seed, bool trace = 
     const double fadePhase = uni(rng);
 
     CwDecoder dec;
+    dec.setSoftDecoding(std::getenv("CW_HARD") == nullptr);
     dec.configure(kRate, kMarkerHz);
     dec.setAutoThreshold(true);
 
@@ -162,6 +166,7 @@ RunResult runOnce(const Scenario& sc, double snrDb, unsigned seed, bool trace = 
     const double step = 2.0 * M_PI * toneHz / kRate;
     double phase = uni(rng);
     size_t mi = 0;
+    double decodeSec = 0.0;
     for (long n0 = 0; n0 < total; n0 += kChunk) {
         int m = static_cast<int>(std::min<long>(kChunk, total - n0));
         for (int j = 0; j < m; j++) {
@@ -187,8 +192,10 @@ RunResult runOnce(const Scenario& sc, double snrDb, unsigned seed, bool trace = 
             I[j] = static_cast<float>(amp * std::cos(phase) + noise(rng));
             Q[j] = static_cast<float>(amp * std::sin(phase) + noise(rng));
         }
+        auto c0 = std::chrono::steady_clock::now();
         dec.configure(kRate, kMarkerHz);
         dec.process(I.data(), Q.data(), m);
+        decodeSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
         if (trace && (n0 / kChunk) % 47 == 0) {  // ~0.5 s
             CwStatus st = dec.status();
             std::string text = dec.takeText();
@@ -198,6 +205,7 @@ RunResult runOnce(const Scenario& sc, double snrDb, unsigned seed, bool trace = 
         }
     }
     r.decoded += dec.takeText();
+    r.cpuShare = decodeSec / endSec;
     std::string a = withoutSpaces(r.sent), b = withoutSpaces(r.decoded);
     r.cer = std::min(1.0, static_cast<double>(editDistance(a, b)) / a.size());
     return r;
@@ -211,7 +219,8 @@ int main(int argc, char** argv) {
             if (std::strcmp(sc.name, argv[2]) != 0) continue;
             unsigned seed = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 1u;
             RunResult r = runOnce(sc, std::atof(argv[3]), seed, argc > 5);
-            std::printf("sent:    %s\ndecoded: %s\nCER %.1f%%\n", r.sent.c_str(), r.decoded.c_str(), r.cer * 100);
+            std::printf("sent:    %s\ndecoded: %s\nCER %.1f%%, decoder CPU %.2f%% of one core\n", r.sent.c_str(),
+                        r.decoded.c_str(), r.cer * 100, r.cpuShare * 100);
             return 0;
         }
         std::printf("unknown scenario\n");

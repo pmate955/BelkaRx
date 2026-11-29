@@ -27,6 +27,8 @@ constexpr float kMatchMaxSec = 0.060f;      // ... at most (some drift and fadin
 constexpr float kAfcBlockSec = 0.25f;       // AFC: frequency error measured per 0.25 s
 constexpr double kAfcGain = 0.5;            // ... and half of it corrected each time
 constexpr double kAfcRangeHz = 60.0;        // ... within this distance of the marker
+constexpr float kMarkPowerTauSec = 0.15f;   // soft decoding: tone power averaged over ~0.15 s keyed (follows QSB)
+constexpr float kSoftSquelchRatio = 0.708f;  // soft decoding: squelch 3 dB below the user's
 constexpr float kMinDitSec = 0.024f;        // 50 WPM: fastest speed decoded
 constexpr float kMaxDitSec = 0.240f;        // 5 WPM: slowest speed decoded
 
@@ -134,6 +136,8 @@ void CwDecoder::resetLevels() {
     charMarks_.clear();
     wordSpaceDone_ = true;
     lastSpaceLen_ = 1 << 20;  // the first mark comes after silence
+    markPower_ = 0.0f;
+    viterbi_.reset();
 }
 
 void CwDecoder::reset() {
@@ -217,6 +221,7 @@ void CwDecoder::processChannelSample(float i, float q) {
     float lengthSamples = ditKnown_ ? std::min(kMatchDits * ditSamples_, kMatchMaxSec * envFs_)
                                     : kMatchDits * kMinDitSec * envFs_;
     int length = std::clamp(static_cast<int>(lengthSamples + 0.5f), 1, kMatchRing);
+    matchLen_ = length;
     float sumI = 0.0f, sumQ = 0.0f;
     for (int k = 1; k <= length; k++) {
         int idx = (ringHead_ - k + kMatchRing) % kMatchRing;
@@ -364,9 +369,24 @@ void CwDecoder::processEnvelopeSample(float e) {
     if (!keyDown_) {
         if (!charMarks_.empty() && stateLen_ > 2.0f * ditSamples_) emitChar();
         if (!wordSpaceDone_ && stateLen_ > 5.0f * ditSamples_) {
-            emitText(" ");
+            emitHard(" ");
             wordSpaceDone_ = true;
         }
+    }
+
+    // Soft decoding: the tone power is learned from the keyed parts (past the edges).
+    if (keyDown_ && stateLen_ > 0.5f * ditSamples_) {
+        if (markPower_ <= 0.0f) markPower_ = e * e;
+        else markPower_ += (e * e - markPower_) * (1.0f / (kMarkPowerTauSec * envFs_));
+    }
+    // Squelch closed: no evidence for a tone (noise alone would be spelled as random letters).
+    // 3 dB lower than the threshold decoder's: the soft decoder still reads weaker signals.
+    float llr = keyLikelihood(e);
+    if (mark_ <= userLevel * kSoftSquelchRatio) llr = std::min(llr, 0.0f);
+    viterbi_.push(llr, ditSamples_, softText_);
+    if (!softText_.empty()) {
+        if (softDecoding_) emitText(softText_);
+        softText_.clear();
     }
 
     snrDb_.store(20.0f * std::log10(std::max(ratio, 1e-6f)), std::memory_order_relaxed);
@@ -394,7 +414,7 @@ void CwDecoder::onMarkEnd(int length) {
     if (charMarks_.size() > 9) {
         // Way too long for any symbol: probably a stuck carrier or noise.
         charMarks_.clear();
-        emitText("*");
+        emitHard("*");
     }
     wordSpaceDone_ = false;
 }
@@ -449,7 +469,39 @@ void CwDecoder::emitChar() {
     charMarks_.clear();
     const auto& table = morseTable();
     auto it = table.find(code);
-    emitText(it != table.end() ? it->second : "*");
+    emitHard(it != table.end() ? it->second : "*");
+}
+
+void CwDecoder::emitHard(const std::string& text) {
+    if (!softDecoding_) emitText(text);
+}
+
+namespace {
+// log I0(x), the modified Bessel function (polynomial below 3.75, asymptotic above).
+float logBesselI0(float x) {
+    if (x < 3.75f) {
+        float y = (x / 3.75f) * (x / 3.75f);
+        return std::log(1.0f + y * (3.5156229f + y * (3.0899424f + y * (1.2067492f +
+                        y * (0.2659732f + y * (0.0360768f + y * 0.0045813f))))));
+    }
+    return x - 0.5f * std::log(2.0f * static_cast<float>(M_PI) * x) + std::log1p(1.0f / (8.0f * x));
+}
+}  // namespace
+
+float CwDecoder::keyLikelihood(float e) const {
+    // log p(e | key down) - log p(e | key up) for the matched filter's envelope: Rice
+    // distribution (tone of amplitude A plus complex noise) against Rayleigh (noise alone).
+    // The noise power comes from the noise floor (mean envelope of Rayleigh noise is
+    // sqrt(pi * power) / 2), the tone power from the keyed parts.
+    if (!levelsInit_) return 0.0f;
+    float noisePower = std::max(noise_ * noise_ * 4.0f / static_cast<float>(M_PI), 1e-20f);
+    float a2 = std::max(markPower_ - noisePower, 0.0f);
+    if (a2 <= 0.0f) return 0.0f;
+    float a = std::sqrt(a2);
+    float llr = -a2 / noisePower + logBesselI0(2.0f * a * e / noisePower);
+    // Neighbouring samples are correlated over the matched filter's length: count each
+    // independent piece of evidence once.
+    return llr / static_cast<float>(matchLen_);
 }
 
 void CwDecoder::emitText(const std::string& text) {

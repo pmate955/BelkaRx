@@ -9,6 +9,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
     RenderHelpers.cpp
     GlWaterfall.cpp
     CwDecoder.cpp
+    MorseViterbi.cpp
     RttyDecoder.cpp
     WefaxDecoder.cpp
     DspBlocks.cpp)
