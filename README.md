@@ -42,8 +42,10 @@ There is no input selector: the audio is captured from the input Android selects
 The decoder works on the I/Q signal itself, not on the waterfall picture:
 1. It mixes the selected tone down to 0 Hz.
 2. It filters a 100 Hz wide channel.
-3. It keys the tone's envelope against an adaptive threshold.
-4. It estimates the dot length from the received elements.
+3. It follows the tone's frequency (AFC), up to 60 Hz from the marker.
+4. It narrows the channel further with a filter matched to the speed: about 30 Hz at 20 WPM, narrower at lower speeds. This lets through less noise, so weaker signals can be decoded.
+5. It keys the tone's envelope against an adaptive threshold.
+6. It estimates the dot length from the received elements.
 
 Speeds from 5 to 50 WPM are decoded, and the speed is followed automatically.
 
@@ -76,9 +78,11 @@ The CW mode, AUTO, and the manual squelch value are remembered between sessions.
 
 ### Tips and limits
 
-* Signals about 10 dB above the noise (in the 100 Hz channel) decode reliably. Weaker ones produce errors.
+* At 20 WPM, signals down to about −6 dB SNR (measured in 2.5 kHz bandwidth, about +8 dB in 100 Hz) decode with less than 10% character errors. Faster signals need more: about −4 dB at 30 WPM and −3 dB at 40 WPM. Below that, the errors grow quickly.
 * Fading (QSB) is followed, but in deep fades the signal drops below the squelch and characters are lost.
-* There is no automatic frequency tracking. If the signal drifts, drag the marker again.
+* A slowly drifting signal is followed automatically within 60 Hz of the marker. If it drifts further, drag the marker again.
+* The decoder needs a few characters at the start of a transmission to find the speed. The first letters may be wrong.
+* `tools/cwbench` contains a test bench: it sends synthetic Morse with noise, fading and keying errors through the decoder and measures the character error rate.
 * If the message *"Raw input not supported, AGC may apply"* appears after **Start**, the phone does not provide an unprocessed audio input. Android's automatic gain control can then raise the noise after each strong signal, which makes decoding harder.
 
 ## RTTY Decoder

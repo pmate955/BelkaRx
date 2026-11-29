@@ -18,9 +18,12 @@ struct CwStatus {
 // Morse (CW) decoder working on the complex I/Q stream.
 //
 // Signal path (audio thread):
-//   I/Q at the input rate -> mix the selected tone down to 0 Hz -> boxcar decimation to ~4 kHz
-//   -> 4th-order Butterworth low-pass on I and Q (100 Hz wide channel) -> envelope
-//   -> averaged to ~500 Hz (2 ms steps) -> adaptive threshold with hysteresis and debounce
+//   I/Q at the input rate -> mix the selected tone (plus the AFC correction) down to 0 Hz
+//   -> boxcar decimation to ~4 kHz -> 4th-order Butterworth low-pass on I and Q (100 Hz wide
+//   channel) -> boxcar decimation to ~500 Hz (2 ms steps)
+//   -> AFC: the tone's frequency error from the phase rotation, the oscillator follows it
+//   -> matched filter: moving average of the I/Q over part of a dot (narrower at lower speeds)
+//   -> envelope -> adaptive threshold with hysteresis and debounce
 //   -> mark/space timing -> dots and dashes -> characters.
 //
 // The dot length is estimated continuously from the recent marks (two clusters: dots and
@@ -64,7 +67,10 @@ private:
     };
 
     void designFilters();
+    void setOscillator();
     void resetLevels();
+    void processChannelSample(float i, float q);
+    void updateAfc(float i, float q);
     void processEnvelopeSample(float env);
     void onMarkEnd(int length);
     void onSpaceEnd(int length);
@@ -89,11 +95,23 @@ private:
     // Stage 2: channel filter.
     Biquad lpI_[2], lpQ_[2];
 
-    // Stage 3: envelope averaged down to ~500 Hz.
+    // Stage 3: I/Q averaged down to ~500 Hz.
     int dec2_ = 8;
     int dec2Count_ = 0;
-    float accEnv_ = 0.0f;
+    float acc2I_ = 0.0f, acc2Q_ = 0.0f;
     float envFs_ = 500.0f;
+
+    // AFC: frequency error of the tone, measured on the 100 Hz channel.
+    double afcHz_ = 0.0;
+    float prevI_ = 0.0f, prevQ_ = 0.0f;
+    double afcAccRe_ = 0.0, afcAccIm_ = 0.0;
+    int afcCount_ = 0;
+
+    // Matched filter: moving average over the newest samples of the 500 Hz I/Q.
+    static constexpr int kMatchRing = 128;
+    float ringI_[kMatchRing] = {};
+    float ringQ_[kMatchRing] = {};
+    int ringHead_ = 0;
 
     // Levels.
     float env_ = 0.0f;
@@ -110,6 +128,7 @@ private:
     int candidateLen_ = 0;
     std::vector<int> charMarks_;  // mark lengths of the character being received
     bool wordSpaceDone_ = true;
+    int lastSpaceLen_ = 0;        // the space before the current mark
     std::vector<int> marks_;
     std::vector<int> spaces_;
     float ditSamples_ = 30.0f;  // 60 ms at 500 Hz = 20 WPM

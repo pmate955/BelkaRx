@@ -22,6 +22,11 @@ constexpr float kAutoFallSec = 1.0f;        // ... estimate falls within ~1 s
 constexpr float kAutoRiseSec = 10.0f;       // ... and rises within ~10 s
 constexpr float kAutoMarginDb = 2.5f;       // ... squelch this far above the noise peaks
 constexpr float kAutoMinThresholdDb = 4.0f;
+constexpr float kMatchDits = 0.6f;          // matched filter length, in dots (see processChannelSample)
+constexpr float kMatchMaxSec = 0.060f;      // ... at most (some drift and fading still pass)
+constexpr float kAfcBlockSec = 0.25f;       // AFC: frequency error measured per 0.25 s
+constexpr double kAfcGain = 0.5;            // ... and half of it corrected each time
+constexpr double kAfcRangeHz = 60.0;        // ... within this distance of the marker
 constexpr float kMinDitSec = 0.024f;        // 50 WPM: fastest speed decoded
 constexpr float kMaxDitSec = 0.240f;        // 5 WPM: slowest speed decoded
 
@@ -105,11 +110,17 @@ void CwDecoder::configure(int sampleRate, double toneHz) {
     if (std::fabs(toneHz - toneHz_) > 1e-6) {
         // A big jump means a different signal: start the level tracking over.
         if (std::fabs(toneHz - toneHz_) > kChannelCutoffHz * 0.6) resetLevels();
+        // The marker moved: the user tuned, the AFC starts from there.
         toneHz_ = toneHz;
-        double angle = -2.0 * M_PI * toneHz / sampleRate_;
-        stepRe_ = std::cos(angle);
-        stepIm_ = std::sin(angle);
+        afcHz_ = 0.0;
+        setOscillator();
     }
+}
+
+void CwDecoder::setOscillator() {
+    double angle = -2.0 * M_PI * (toneHz_ + afcHz_) / sampleRate_;
+    stepRe_ = std::cos(angle);
+    stepIm_ = std::sin(angle);
 }
 
 void CwDecoder::resetLevels() {
@@ -122,6 +133,7 @@ void CwDecoder::resetLevels() {
     candidateLen_ = 0;
     charMarks_.clear();
     wordSpaceDone_ = true;
+    lastSpaceLen_ = 1 << 20;  // the first mark comes after silence
 }
 
 void CwDecoder::reset() {
@@ -130,7 +142,15 @@ void CwDecoder::reset() {
     dec1Count_ = 0;
     acc1I_ = acc1Q_ = 0.0f;
     dec2Count_ = 0;
-    accEnv_ = 0.0f;
+    acc2I_ = acc2Q_ = 0.0f;
+    afcHz_ = 0.0;
+    if (sampleRate_ > 0) setOscillator();
+    prevI_ = prevQ_ = 0.0f;
+    afcAccRe_ = afcAccIm_ = 0.0;
+    afcCount_ = 0;
+    std::fill(std::begin(ringI_), std::end(ringI_), 0.0f);
+    std::fill(std::begin(ringQ_), std::end(ringQ_), 0.0f);
+    ringHead_ = 0;
     for (auto& bq : lpI_) bq.clear();
     for (auto& bq : lpQ_) bq.clear();
     env_ = noise_ = mark_ = 0.0f;
@@ -168,11 +188,12 @@ void CwDecoder::process(const float* inI, const float* inQ, int count) {
         float q1 = lpQ_[1].run(lpQ_[0].run(acc1Q_ * invDec1));
         acc1I_ = acc1Q_ = 0.0f;
 
-        accEnv_ += std::sqrt(i1 * i1 + q1 * q1);
+        acc2I_ += i1;
+        acc2Q_ += q1;
         if (++dec2Count_ < dec2_) continue;
         dec2Count_ = 0;
-        processEnvelopeSample(accEnv_ * invDec2);
-        accEnv_ = 0.0f;
+        processChannelSample(acc2I_ * invDec2, acc2Q_ * invDec2);
+        acc2I_ = acc2Q_ = 0.0f;
     }
     // Keep the oscillator on the unit circle.
     double mag = std::sqrt(oscRe_ * oscRe_ + oscIm_ * oscIm_);
@@ -180,6 +201,52 @@ void CwDecoder::process(const float* inI, const float* inQ, int count) {
         oscRe_ /= mag;
         oscIm_ /= mag;
     }
+}
+
+void CwDecoder::processChannelSample(float i, float q) {
+    updateAfc(i, q);
+
+    // Matched filter: the average of the I/Q over part of a dot. A dot is a burst of tone; adding
+    // its samples up coherently keeps all of the tone but only ~1/length Hz of the noise: about
+    // 30 Hz at 20 WPM instead of the 100 Hz channel. Shorter than a dot, so a station somewhat
+    // faster than the estimate still reaches full level, and the marks keep their length at
+    // the half-level cut. Until the speed is known it is short (wide), right for any speed.
+    ringI_[ringHead_] = i;
+    ringQ_[ringHead_] = q;
+    ringHead_ = (ringHead_ + 1) % kMatchRing;
+    float lengthSamples = ditKnown_ ? std::min(kMatchDits * ditSamples_, kMatchMaxSec * envFs_)
+                                    : kMatchDits * kMinDitSec * envFs_;
+    int length = std::clamp(static_cast<int>(lengthSamples + 0.5f), 1, kMatchRing);
+    float sumI = 0.0f, sumQ = 0.0f;
+    for (int k = 1; k <= length; k++) {
+        int idx = (ringHead_ - k + kMatchRing) % kMatchRing;
+        sumI += ringI_[idx];
+        sumQ += ringQ_[idx];
+    }
+    processEnvelopeSample(std::sqrt(sumI * sumI + sumQ * sumQ) / length);
+}
+
+void CwDecoder::updateAfc(float i, float q) {
+    // Phase rotation between neighbouring samples, power weighted: z[n] * conj(z[n-1]). The tone
+    // dominates the sum while it is keyed; noise alone adds a real (zero angle) term, so it only
+    // slows the correction down and does not pull the frequency away.
+    afcAccRe_ += static_cast<double>(i) * prevI_ + static_cast<double>(q) * prevQ_;
+    afcAccIm_ += static_cast<double>(q) * prevI_ - static_cast<double>(i) * prevQ_;
+    prevI_ = i;
+    prevQ_ = q;
+    if (++afcCount_ < static_cast<int>(kAfcBlockSec * envFs_)) return;
+    // Correct only while a signal is being received (squelch open): noise alone carries no
+    // frequency, and a quiet channel should keep the last tuning.
+    if (signal_ && levelsInit_) {
+        double errorHz = std::atan2(afcAccIm_, afcAccRe_) * envFs_ / (2.0 * M_PI);
+        double next = std::clamp(afcHz_ + kAfcGain * errorHz, -kAfcRangeHz, kAfcRangeHz);
+        if (std::fabs(next - afcHz_) > 0.05) {
+            afcHz_ = next;
+            setOscillator();
+        }
+    }
+    afcAccRe_ = afcAccIm_ = 0.0;
+    afcCount_ = 0;
 }
 
 void CwDecoder::processEnvelopeSample(float e) {
@@ -310,8 +377,14 @@ void CwDecoder::processEnvelopeSample(float e) {
 void CwDecoder::onMarkEnd(int length) {
     if (length <= 0) return;
     // A mark much longer than a dash (tuning, a carrier, noise) would wreck the speed estimate.
-    float maxPlausible = ditKnown_ ? 6.0f * ditSamples_ : 0.5f * envFs_;
-    if (length <= maxPlausible) {
+    // Never below 0.5 s: a speed estimate that is too high (noise blips before the first
+    // characters) would otherwise reject the real dashes and could never correct itself.
+    float maxPlausible = std::max(ditKnown_ ? 6.0f * ditSamples_ : 0.0f, 0.5f * envFs_);
+    // A mark after a long silence is not used either: noise blips before a transmission are
+    // isolated, and a few of them in the first estimate locked the decoder to the top speed.
+    // Real elements come in groups, separated by short gaps.
+    bool isolated = lastSpaceLen_ >= 10.0f * ditSamples_;
+    if (length <= maxPlausible && !isolated) {
         pushHistory(marks_, length);
         updateDitEstimate();
     }
@@ -327,6 +400,7 @@ void CwDecoder::onMarkEnd(int length) {
 }
 
 void CwDecoder::onSpaceEnd(int length) {
+    lastSpaceLen_ = length;
     // Long pauses say nothing about the speed.
     if (length > 0 && length < 10.0f * ditSamples_) pushHistory(spaces_, length);
 }
