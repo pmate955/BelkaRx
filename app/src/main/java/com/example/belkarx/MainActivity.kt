@@ -155,14 +155,30 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         Log.d("BelkaRx", "Waterfall long-press: marker toggled to $newState at x=$longPressDownX")
     }
+    private var lastRenderFrameNanos = 0L
     private val renderFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             // Runs on the render thread; Choreographer.getInstance() is that thread's instance.
             if (!useVsyncRenderLoop) return
-            if (isRecording.get() && surface != null) {
+            // At most ~60 frames per second: on a 120 Hz display every second vsync. The
+            // waterfall moves ~94 rows per second, smooth at 60 frames; 120 only doubled the cost.
+            if (isRecording.get() && surface != null &&
+                frameTimeNanos - lastRenderFrameNanos >= MIN_RENDER_INTERVAL_NS
+            ) {
+                lastRenderFrameNanos = frameTimeNanos
                 renderFrame(frameTimeNanos)
             }
             Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    /** Asks for 60 Hz on the waterfall surface, so the display need not run at 120 Hz for it. */
+    private fun requestWaterfallFrameRate(surface: Surface) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            surface.setFrameRate(TARGET_FRAME_RATE, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        } catch (e: Exception) {
+            Log.w("BelkaRx", "Could not set the waterfall frame rate: ${e.message}")
         }
     }
 
@@ -510,7 +526,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (enabled) {
             cwPollHandler.post(cwPollRunnable)
         } else {
-            binding.cwKeyIndicator.backgroundTintList = ColorStateList.valueOf(CW_COLOR_IDLE)
+            setIndicatorColor(binding.cwKeyIndicator, CW_COLOR_IDLE)
         }
     }
 
@@ -528,7 +544,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             cwStatus[3] > 0.5f -> CW_COLOR_SIGNAL
             else -> CW_COLOR_IDLE
         }
-        binding.cwKeyIndicator.backgroundTintList = ColorStateList.valueOf(color)
+        setIndicatorColor(binding.cwKeyIndicator, color)
     }
 
     private fun applyRttyEnabled(enabled: Boolean) {
@@ -547,7 +563,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (enabled) {
             cwPollHandler.post(rttyPollRunnable)
         } else {
-            binding.rttySignalIndicator.backgroundTintList = ColorStateList.valueOf(CW_COLOR_IDLE)
+            setIndicatorColor(binding.rttySignalIndicator, CW_COLOR_IDLE)
         }
     }
 
@@ -600,7 +616,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             rttyStatus[2] > 0.5f -> RttyScopeView.MARK_COLOR
             else -> RttyScopeView.SPACE_COLOR
         }
-        binding.rttySignalIndicator.backgroundTintList = ColorStateList.valueOf(color)
+        setIndicatorColor(binding.rttySignalIndicator, color)
     }
 
     private fun applyWefaxEnabled(enabled: Boolean) {
@@ -621,7 +637,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (enabled) {
             cwPollHandler.post(wefaxPollRunnable)
         } else {
-            binding.wefaxStateIndicator.backgroundTintList = ColorStateList.valueOf(CW_COLOR_IDLE)
+            setIndicatorColor(binding.wefaxStateIndicator, CW_COLOR_IDLE)
         }
     }
 
@@ -831,7 +847,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             WEFAX_STATE_STOPPED -> WEFAX_COLOR_STOPPED
             else -> CW_COLOR_IDLE
         }
-        binding.wefaxStateIndicator.backgroundTintList = ColorStateList.valueOf(color)
+        setIndicatorColor(binding.wefaxStateIndicator, color)
+    }
+
+    /** Status dots: polled 10 times a second, and each new tint redraws the whole panel. */
+    private fun setIndicatorColor(view: View, color: Int) {
+        if (view.backgroundTintList?.defaultColor != color) view.backgroundTintList = ColorStateList.valueOf(color)
     }
 
     /** Polled labels: setting the same text again would still lay the panel out again. */
@@ -2014,6 +2035,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Pass surface to native renderer.
         val s = surface
         if (s != null) {
+            requestWaterfallFrameRate(s)
             setNativeSurface(s)
             if (isRecording.get() && audioRecord != null) {
                 startVsyncRenderLoop()
@@ -2025,6 +2047,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surface = holder.surface
         val s = surface
         if (s != null) {
+            requestWaterfallFrameRate(s)
             setNativeSurface(s)
             if (isRecording.get() && audioRecord != null) {
                 startVsyncRenderLoop()
@@ -2110,6 +2133,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     companion object {
+        /** Waterfall frame rate: plenty for ~94 rows per second, half the work of 120 Hz. */
+        private const val TARGET_FRAME_RATE = 60f
+        /** A little under 1/60 s, so a 60 Hz display renders every vsync and 120 Hz every second. */
+        private const val MIN_RENDER_INTERVAL_NS = 14_000_000L
         /** Folder inside Pictures (FAX images) and Documents (CW / RTTY logs) for saved files. */
         private const val SAVE_FOLDER = "BelkaRx"
         /**
