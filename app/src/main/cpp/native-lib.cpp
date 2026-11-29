@@ -136,16 +136,6 @@ struct RenderConfigSnapshot {
     bool wefaxEnabled;
 };
 
-// A decoder (CW, RTTY or WEFAX) is on: zoom uses the narrow window around the marker.
-bool decoderZoom(const RenderConfigSnapshot& config) {
-    return config.cwEnabled || config.rttyEnabled || config.wefaxEnabled;
-}
-
-// Same, from the globals (caller holds g_mutex).
-bool anyDecoderEnabledLocked() {
-    return cwDecoderEnabled || rttyDecoderEnabled || wefaxDecoderEnabled;
-}
-
 int getWaterfallRows(int height) {
     return height > kTopMargin ? (height - kTopMargin) : 0;
 }
@@ -310,8 +300,7 @@ void computeCurrentViewWindowHz(double& outViewStartHz, double& outViewSpanHz) {
         currentSampleRate,
         zoomEnabled,
         zoomCenteredFromTouch,
-        zoomCenterFrequencyHz,
-        anyDecoderEnabledLocked());
+        zoomCenterFrequencyHz);
     double binHz = static_cast<double>(currentSampleRate) / static_cast<double>(kFftSize);
     outViewStartHz = static_cast<double>(scaleSpan.startBin) * binHz;
     outViewSpanHz = static_cast<double>(scaleSpan.visibleBins) * binHz;
@@ -444,10 +433,10 @@ extern "C" JNIEXPORT void JNICALL
 Java_hu_ha8mz_belkarx_MainActivity_setZoom(JNIEnv* env, jobject /* this */, jboolean enabled) {
     std::lock_guard<std::mutex> lock(g_mutex);
     zoomEnabled = (enabled == JNI_TRUE);
-    // In CW / RTTY mode, zoom in around the decoder's marker instead of the fixed IF frequency.
-    zoomCenteredFromTouch = zoomEnabled && anyDecoderEnabledLocked() && adjustableMarkerEnabled;
+    // With the marker on (always in decoder mode), zoom in around it instead of the fixed IF frequency.
+    zoomCenteredFromTouch = zoomEnabled && adjustableMarkerEnabled;
     if (zoomCenteredFromTouch) zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;
-    LOGI("setZoom: %s", zoomEnabled ? "true" : "false (±24kHz @DC)");
+    LOGI("setZoom: %s", zoomEnabled ? "true" : "false");
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -643,7 +632,7 @@ static void drawFrequencyGridLines(uint32_t* dest, int stride, int width, int he
         return;
     }
 
-    // Narrow views (CW zoom) get a tick and a label every kHz; wider ones every 5 kHz / 10 kHz.
+    // Narrow views (zoom) get a tick and a label every kHz; wider ones every 5 kHz / 10 kHz.
     const bool fineScale = viewSpanHz < 10000.0;
     const double kTickStepHz = fineScale ? 1000.0 : 5000.0;
     const int labelEveryKHz = fineScale ? 1 : 10;
@@ -928,7 +917,7 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
     const int width = ring->width;
 
     SpectrumSpan span = computeSpectrumSpan(fftSize, config.sampleRate, config.zoom, config.zoomHasCustomCenter,
-                                            config.zoomCenterHz, decoderZoom(config));
+                                            config.zoomCenterHz);
 
     double minMag = 1e9, maxMag = -1e9;
     thread_local std::vector<double> lineMags;
@@ -1104,7 +1093,7 @@ bool sameOverlayConfig(const RenderConfigSnapshot& a, const RenderConfigSnapshot
 void drawOverlayMarks(uint32_t* dest, int width, int height, const RenderConfigSnapshot& config) {
     constexpr int kFftSize = 4096;
     SpectrumSpan scaleSpan = computeSpectrumSpan(
-        kFftSize, config.sampleRate, config.zoom, config.zoomHasCustomCenter, config.zoomCenterHz, decoderZoom(config));
+        kFftSize, config.sampleRate, config.zoom, config.zoomHasCustomCenter, config.zoomCenterHz);
     double binHz = static_cast<double>(config.sampleRate) / static_cast<double>(kFftSize);
 
     double referenceFrequencyHz = computeReferenceFrequencyHz(width, config.sampleRate, config.demodMode);
@@ -1308,7 +1297,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_hu_ha8mz_belkarx_MainActivity_setCwEnabled(JNIEnv*, jobject, jboolean enabled) {
     std::lock_guard<std::mutex> lock(g_mutex);
     cwDecoderEnabled = (enabled == JNI_TRUE);
-    // Turning CW on with zoom already on: the narrower CW zoom window is centered on the marker.
+    // Turning CW on with zoom already on: the zoom window is centered on the marker.
     if (cwDecoderEnabled && zoomEnabled && adjustableMarkerEnabled && !zoomCenteredFromTouch) {
         zoomCenteredFromTouch = true;
         zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;
@@ -1323,7 +1312,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_hu_ha8mz_belkarx_MainActivity_setRttyEnabled(JNIEnv*, jobject, jboolean enabled) {
     std::lock_guard<std::mutex> lock(g_mutex);
     rttyDecoderEnabled = (enabled == JNI_TRUE);
-    // As with CW: with zoom already on, the narrow zoom window is centered on the marker.
+    // As with CW: with zoom already on, the zoom window is centered on the marker.
     if (rttyDecoderEnabled && zoomEnabled && adjustableMarkerEnabled && !zoomCenteredFromTouch) {
         zoomCenteredFromTouch = true;
         zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;
@@ -1376,7 +1365,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_hu_ha8mz_belkarx_MainActivity_setWefaxEnabled(JNIEnv*, jobject, jboolean enabled) {
     std::lock_guard<std::mutex> lock(g_mutex);
     wefaxDecoderEnabled = (enabled == JNI_TRUE);
-    // As with CW: with zoom already on, the narrow zoom window is centered on the marker.
+    // As with CW: with zoom already on, the zoom window is centered on the marker.
     if (wefaxDecoderEnabled && zoomEnabled && adjustableMarkerEnabled && !zoomCenteredFromTouch) {
         zoomCenteredFromTouch = true;
         zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;

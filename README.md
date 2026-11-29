@@ -16,7 +16,7 @@ Signal processing (FFT, CW and RTTY decoding) runs in native C++ code. The water
   * **Mono:** a single-color trace.
 * **Demodulation modes:** the **AM / USB / LSB** button steps through the modes. The yellow arrow marks the reference frequency, and an orange bar shows the receive band of the mode.
 * **Marker:** turn on **Marker**, or long-press the waterfall, then drag the cyan line to a signal. Its label shows the offset from the demodulation reference in Hz.
-* **Zoom:** **Zoom** shows a 24 kHz wide part of the band instead of the full 48 kHz. Double-tap the waterfall to zoom in around that point, and double-tap again to zoom out.
+* **Zoom:** **Zoom** shows a 6 kHz wide part of the band instead of the full 48 kHz, with a scale mark every kHz. With the marker on, it is centered on the marker. Double-tap the waterfall to zoom in around that point, and double-tap again to zoom out.
 * **Sensitivity and contrast:** two sliders set the signal level reference and the dynamic range, so that signals stand out from the noise floor.
 * **Swap I/Q:** fixes a mirrored spectrum if the sound card's left and right channels are swapped.
 * **Waterfall colors:** pick a color scale from the gradient swatches: Classic Rainbow, Light Blue, Grayscale, Cool-Hot, Green Phosphor or LCD. Long-press a swatch to see its name.
@@ -51,10 +51,10 @@ Speeds from 5 to 50 WPM are decoded, and the speed is followed automatically.
 
 1. Tap **CW** (next to Spectrum / Fill / Mono). The marker turns on with it, because the decoder listens at the marker frequency.
 2. Drag the marker onto a CW signal on the waterfall. When you release it, the marker snaps to the strongest signal within ±100 Hz, so it does not need to be exact. A green band shows the decoder's 100 Hz channel.
-3. Turn on **Zoom** to tune more easily. In CW mode the zoom shows 6 kHz around the marker, with a scale mark every kHz. Double-tapping zooms in at the tapped point.
+3. Turn on **Zoom** to tune more easily. In CW mode the zoom shows 6 kHz around the marker. Double-tapping zooms in at the tapped point.
 4. The decoded text appears in the strip at the bottom of the waterfall.
 
-While CW is on, a long press on the waterfall does not turn the marker off, so the decoder cannot be stopped by accident. To turn the marker off, turn CW off first.
+While CW is on, the marker cannot be turned off: the **Marker** button is disabled and a long press on the waterfall does not turn it off, so the decoder cannot be stopped by accident. To turn the marker off, turn CW off first.
 
 ### The CW strip
 
@@ -100,7 +100,7 @@ Real NAVTEX (518 and 490 kHz) uses SITOR-B, a different code at 100 baud, which 
 4. Turn on **Zoom** to tune more easily: as in CW mode, it shows 6 kHz around the marker.
 5. If only garbage appears on a clean signal, tap **Invert**: the station sends mark on the lower frequency (or the I/Q channels are swapped).
 
-As in CW mode, a long press on the waterfall does not turn the marker off while RTTY is on.
+As in CW mode, the marker cannot be turned off (button or long press) while RTTY is on.
 
 ### The RTTY strip
 

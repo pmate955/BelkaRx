@@ -722,8 +722,8 @@
                 android:contentDescription="Slant correction, parts per million"
                 android:stepSize="1"
                 android:value="0"
-                android:valueFrom="-300"
-                android:valueTo="300"
+                android:valueFrom="-100"
+                android:valueTo="100"
                 app:labelBehavior="gone" />
 
             <ToggleButton

@@ -9,8 +9,8 @@ struct SpectrumSpan {
 };
 
 void unpackIqSamples(const int16_t* interleavedIq, int fftSize, bool swapIq, std::vector<float>& real, std::vector<float>& imag);
-// deepZoom (CW mode): a 4x narrower zoom window (6 kHz instead of 24 kHz) for picking weak, narrow signals.
-SpectrumSpan computeSpectrumSpan(int fftSize, int sampleRate, bool zoomEnabled, bool hasCustomZoomCenter, double customZoomCenterHz, bool deepZoom = false);
+// Zoom shows 1/8 of the band (6 kHz of 48 kHz) around the custom center or the tracked IF.
+SpectrumSpan computeSpectrumSpan(int fftSize, int sampleRate, bool zoomEnabled, bool hasCustomZoomCenter, double customZoomCenterHz);
 void computeLineMagnitudes(
     const std::vector<float>& real,
     const std::vector<float>& imag,

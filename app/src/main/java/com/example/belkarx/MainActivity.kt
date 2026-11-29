@@ -453,6 +453,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun decoderOn() =
         binding.cwToggle.isChecked || binding.rttyToggle.isChecked || binding.wefaxToggle.isChecked
 
+    /** The decoders listen at the marker: while one is on, the Marker button cannot turn it off. */
+    private fun updateMarkerToggleEnabled() {
+        binding.markerToggle.isEnabled = !decoderOn()
+    }
+
     /** The waterfall overlay keeps the marker above the visible decoder strip. */
     private fun updateOverlayInset() {
         val panel = listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel)
@@ -474,6 +479,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             binding.markerToggle.isChecked = true
         }
         setCwEnabled(enabled)
+        updateMarkerToggleEnabled()
         binding.cwPanel.visibility = if (enabled) View.VISIBLE else View.GONE
         binding.cwScope.running = enabled
         updateOverlayInset()
@@ -509,6 +515,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             binding.markerToggle.isChecked = true
         }
         setRttyEnabled(enabled)
+        updateMarkerToggleEnabled()
         binding.rttyPanel.visibility = if (enabled) View.VISIBLE else View.GONE
         binding.rttyScope.running = enabled
         updateOverlayInset()
@@ -581,6 +588,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Turning the decoder off ends a recording; the image stays until a new one starts.
         if (!enabled) wefaxStop()
         setWefaxEnabled(enabled)
+        updateMarkerToggleEnabled()
         binding.wefaxPanel.visibility = if (enabled) View.VISIBLE else View.GONE
         updateOverlayInset()
         cwPollHandler.removeCallbacks(wefaxPollRunnable)
