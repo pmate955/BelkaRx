@@ -1,20 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Decoder bar item: no frame; the selected one gets a faint accent tint behind icon and label. -->
+<!-- Decoder bar item at the bottom (portrait): the selected one gets a short accent line on top and a faint accent tint. -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
     android:color="#22FFFFFF">
     <item>
         <selector>
             <item android:state_checked="true">
-                <inset
-                    android:insetLeft="6dp"
-                    android:insetTop="4dp"
-                    android:insetRight="6dp"
-                    android:insetBottom="4dp">
-                    <shape android:shape="rectangle">
-                        <corners android:radius="14dp" />
-                        <solid android:color="#26BB86FC" />
-                    </shape>
-                </inset>
+                <layer-list>
+                    <item>
+                        <color android:color="#14BB86FC" />
+                    </item>
+                    <item
+                        android:height="2dp"
+                        android:gravity="top|fill_horizontal"
+                        android:left="16dp"
+                        android:right="16dp">
+                        <shape android:shape="rectangle">
+                            <corners android:radius="1dp" />
+                            <solid android:color="?attr/colorPrimary" />
+                        </shape>
+                    </item>
+                </layer-list>
             </item>
             <item>
                 <color android:color="@android:color/transparent" />

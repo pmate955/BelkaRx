@@ -7,18 +7,17 @@
     android:paddingTop="0dp"
     tools:context=".MainActivity">
 
-    <ToggleButton
-        style="@style/Widget.BelkaRx.RoundButton"
+    <!-- Hides / shows the controls; 40dp square, placed so the rows below stay where they were. -->
+    <ImageButton
+        style="@style/Widget.BelkaRx.IconButton"
         android:id="@+id/toggleControlsButton"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
         android:layout_marginStart="16dp"
-        android:layout_marginTop="24dp"
-        android:textOn="▲"
-        android:textOff="▲"
-        android:checked="false"
-        android:textSize="14sp"
-                app:layout_constraintStart_toStartOf="parent"
+        android:layout_marginTop="28dp"
+        android:contentDescription="Hide controls"
+        android:src="@drawable/ic_chevron_up"
+        app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
     <LinearLayout
@@ -52,7 +51,7 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="16dp"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toBottomOf="@+id/toggleControlsButton">
@@ -396,7 +395,7 @@
                     android:text="Clear" />
 
                 <Button
-                    style="@style/Widget.BelkaRx.ModeButton"
+                    style="@style/Widget.BelkaRx.ModeButton.Tonal"
                     android:id="@+id/cwSaveButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -578,7 +577,7 @@
                     android:text="Clear" />
 
                 <Button
-                    style="@style/Widget.BelkaRx.ModeButton"
+                    style="@style/Widget.BelkaRx.ModeButton.Tonal"
                     android:id="@+id/rttySaveButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -632,7 +631,7 @@
                 android:textSize="12sp" />
 
             <Button
-                style="@style/Widget.BelkaRx.ModeButton"
+                style="@style/Widget.BelkaRx.ModeButton.Tonal"
                 android:id="@+id/wefaxStartButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -814,32 +813,33 @@
             android:layout_weight="1"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp" />
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp" />
     </LinearLayout>
 
+    <!-- Sensitivity: an icon instead of a caption (long-press shows the name), beside the slider. -->
     <LinearLayout
         android:id="@+id/sensitivityView"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
         tools:ignore="MissingConstraints">
-        <TextView
-            android:id="@+id/sensitivityLabel"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:layout_marginTop="0dp"
-            android:layout_marginBottom="2dp"
-            android:text="Sensitivity"
-            android:textColor="@android:color/white" />
+
+        <ImageView
+            style="@style/Widget.BelkaRx.SliderIcon"
+            android:id="@+id/sensitivityIcon"
+            android:src="@drawable/ic_slider_sensitivity"
+            android:importantForAccessibility="no"
+            android:tooltipText="Sensitivity" />
+
         <com.google.android.material.slider.Slider
             style="@style/Widget.BelkaRx.Slider"
             android:id="@+id/sensitivitySeekBar"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_weight="1"
             android:layout_marginEnd="8dp"
-            android:layout_marginStart="8dp"
             android:contentDescription="Sensitivity"
             android:valueFrom="0"
             android:valueTo="130"
@@ -847,28 +847,29 @@
             android:stepSize="1" />
     </LinearLayout>
 
+    <!-- Contrast: an icon instead of a caption (long-press shows the name), beside the slider. -->
     <LinearLayout
         android:id="@+id/contrastView"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
         tools:ignore="MissingConstraints">
-        <TextView
-            android:id="@+id/contrastLabel"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:layout_marginTop="0dp"
-            android:layout_marginBottom="2dp"
-            android:text="Contrast"
-            android:textColor="@android:color/white" />
+
+        <ImageView
+            style="@style/Widget.BelkaRx.SliderIcon"
+            android:id="@+id/contrastIcon"
+            android:src="@drawable/ic_slider_contrast"
+            android:importantForAccessibility="no"
+            android:tooltipText="Contrast" />
+
         <com.google.android.material.slider.Slider
             style="@style/Widget.BelkaRx.Slider"
             android:id="@+id/contrastSeekBar"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_weight="1"
             android:layout_marginEnd="8dp"
-            android:layout_marginStart="8dp"
             android:contentDescription="Contrast"
             android:valueFrom="0"
             android:valueTo="300"

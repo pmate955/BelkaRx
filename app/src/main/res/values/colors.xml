@@ -7,4 +7,18 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+
+    <!-- Controls (toggles, icon buttons, segments) on the dark background. -->
+    <color name="control_fill">#FF232529</color>
+    <color name="control_outline">#FF34373C</color>
+    <color name="control_fill_disabled">#08FFFFFF</color>
+    <color name="control_outline_disabled">#14FFFFFF</color>
+    <color name="slider_track">#FF2E3034</color>
+    <color name="stop">#FFCF6679</color>
+    <!-- Tonal fill and outline of the main action button in a decoder panel. -->
+    <color name="tonal_fill">#24BB86FC</color>
+    <color name="tonal_outline">#73BB86FC</color>
+    <!-- Decoder sheet and its top edge. -->
+    <color name="sheet">#FF1E1F22</color>
+    <color name="sheet_edge">#FF2A2C30</color>
 </resources>

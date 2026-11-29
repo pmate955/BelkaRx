@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Square icon button (show/hide controls), styled like a toggle that is off. -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="#33FFFFFF">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/corner_control" />
+            <solid android:color="@color/control_fill" />
+            <stroke android:width="1dp" android:color="@color/control_outline" />
+        </shape>
+    </item>
+</ripple>

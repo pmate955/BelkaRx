@@ -34,6 +34,7 @@ import android.widget.Toast
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.content.res.ColorStateList
 import android.net.Uri
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,6 +45,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.slider.Slider
 import hu.ha8mz.belkarx.databinding.ActivityMainBinding
@@ -266,18 +268,16 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         setupColorScaleSwatches()
 
         binding.toggleControlsButton.setOnClickListener {
-            binding.toggleControlsButton.isChecked = false // Soha ne maradjon benyomva
+            val button = binding.toggleControlsButton
             val controlsContainer = binding.controlsContainer
             if (controlsContainer.visibility == View.VISIBLE) {
                 controlsContainer.visibility = View.GONE
-                binding.toggleControlsButton.textOn = "▼"
-                binding.toggleControlsButton.textOff = "▼"
-                binding.toggleControlsButton.isChecked = false // Update UI refresh
+                button.setImageResource(R.drawable.ic_chevron_down)
+                button.contentDescription = "Show controls"
             } else {
                 controlsContainer.visibility = View.VISIBLE
-                binding.toggleControlsButton.textOn = "▲"
-                binding.toggleControlsButton.textOff = "▲"
-                binding.toggleControlsButton.isChecked = false // Update UI refresh
+                button.setImageResource(R.drawable.ic_chevron_up)
+                button.contentDescription = "Hide controls"
             }
         }
 
@@ -812,8 +812,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     /**
-     * A row of pill-shaped choices (one selected), like a segmented button. [onSelect] gets the
-     * index of the tapped one.
+     * A row of connected choices (one selected), like a segmented button: the row's outline color
+     * shows through the 2dp gaps between the segments. [onSelect] gets the index of the tapped one.
      */
     private fun buildSegments(
         row: LinearLayout,
@@ -824,6 +824,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     ) {
         row.removeAllViews()
         out.clear()
+        row.background = GradientDrawable().apply {
+            cornerRadius = dp(7).toFloat()
+            setColor(ContextCompat.getColor(this@MainActivity, R.color.control_outline))
+        }
+        row.setPadding(dp(2), dp(2), dp(2), dp(2))
         labels.forEachIndexed { index, label ->
             val segment = TextView(this).apply {
                 text = label
@@ -837,7 +842,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 setOnClickListener { onSelect(index) }
             }
             row.addView(segment, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginStart = if (index == 0) 0 else dp(4)
+                marginStart = if (index == 0) 0 else dp(2)
             })
             out.add(segment)
         }
@@ -846,17 +851,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun showSelectedSegment(segments: List<TextView>, selected: Int) {
         val primary = MaterialColors.getColor(binding.root, com.google.android.material.R.attr.colorPrimary)
         val onPrimary = MaterialColors.getColor(binding.root, com.google.android.material.R.attr.colorOnPrimary)
+        val fill = ContextCompat.getColor(this, R.color.control_fill)
+        // Rounder on the outer ends of the group, nearly square between the segments.
+        val outer = dp(5).toFloat()
+        val inner = dp(2).toFloat()
         segments.forEachIndexed { index, segment ->
             val isSelected = index == selected
             segment.isSelected = isSelected  // TalkBack reads "selected"
+            val start = if (index == 0) outer else inner
+            val end = if (index == segments.lastIndex) outer else inner
             segment.background = GradientDrawable().apply {
-                cornerRadius = dp(100).toFloat()
-                if (isSelected) {
-                    setColor(primary)
-                } else {
-                    setColor(0x14FFFFFF)
-                    setStroke(dp(1), 0x40FFFFFF)
-                }
+                // top-left, top-right, bottom-right, bottom-left (x, y pairs)
+                cornerRadii = floatArrayOf(start, start, end, end, end, end, start, start)
+                setColor(if (isSelected) primary else fill)
             }
             segment.setTextColor(if (isSelected) onPrimary else Color.WHITE)
         }
@@ -1124,6 +1131,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
             if (child is ToggleButton) {
+                // The selection line sits on the edge next to the waterfall.
+                child.setBackgroundResource(if (landscape) R.drawable.bg_nav_item_side else R.drawable.bg_nav_item)
                 // Landscape rail: less padding, so six items fit beside a short waterfall.
                 val vertical = dp(if (landscape) 2 else 10)
                 child.setPadding(0, vertical, 0, vertical)
@@ -1201,7 +1210,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     /**
      * Waterfall color scale picker: one small swatch per scale showing its gradient (sampled
      * from the native color scale, weak signals on the left). The selected one has a white
-     * frame; long-press shows the name.
+     * frame around it, with a small gap so the gradient stays visible; long-press shows the name.
      */
     private fun setupColorScaleSwatches() {
         val row = binding.colorScaleRow
@@ -1210,9 +1219,18 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val preview = IntArray(16)
         COLOR_SCALE_NAMES.forEachIndexed { index, name ->
             getColorScalePreview(index, preview)
+            val frame = GradientDrawable().apply {
+                cornerRadius = dp(6).toFloat()
+                setColor(Color.TRANSPARENT)
+            }
+            val gradient = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, preview.copyOf()).apply {
+                cornerRadius = dp(3).toFloat()
+                setStroke(dp(1), 0x2EFFFFFF)
+            }
             val swatch = View(this).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, preview.copyOf()).apply {
-                    cornerRadius = dp(6).toFloat()
+                background = LayerDrawable(arrayOf(frame, gradient)).apply {
+                    val gap = dp(4)
+                    setLayerInset(1, gap, gap, gap, gap)
                 }
                 contentDescription = "$name color scale"
                 tooltipText = name
@@ -1220,8 +1238,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 isFocusable = true
                 setOnClickListener { selectColorScale(index, fromUser = true) }
             }
-            row.addView(swatch, LinearLayout.LayoutParams(0, dp(26), 1f).apply {
-                marginStart = if (index == 0) 0 else dp(6)
+            // 4dp of each side is the frame's room, so 34dp tall shows a 26dp gradient.
+            row.addView(swatch, LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                marginStart = if (index == 0) 0 else dp(-2)
             })
             colorScaleSwatches.add(swatch)
         }
@@ -1233,10 +1252,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         colorScaleSwatches.forEachIndexed { i, swatch ->
             val selected = i == colorScaleIndex
             swatch.isSelected = selected  // TalkBack reads "selected"
-            (swatch.background as? GradientDrawable)?.setStroke(
-                dp(if (selected) 2 else 1),
-                if (selected) Color.WHITE else 0x66FFFFFF,
-            )
+            val frame = (swatch.background as? LayerDrawable)?.getDrawable(0) as? GradientDrawable
+            frame?.setStroke(dp(2), if (selected) Color.WHITE else Color.TRANSPARENT)
         }
         setColorScale(colorScaleIndex)
         if (fromUser) {
