@@ -293,6 +293,25 @@
             android:drawableTop="@drawable/ic_toggle_fax"
             android:textOff="FAX"
             android:textOn="FAX" />
+
+        <View
+            android:layout_width="1dp"
+            android:layout_height="24dp"
+            android:layout_gravity="center"
+            android:background="#2C2D30"
+            android:tag="item" />
+
+        <ToggleButton
+            style="@style/Widget.BelkaRx.NavItem"
+            android:id="@+id/hfdlToggle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:checked="false"
+            android:contentDescription="HFDL aircraft data decoder"
+            android:drawableTop="@drawable/ic_toggle_hfdl"
+            android:textOff="HFDL"
+            android:textOn="HFDL" />
     </LinearLayout>
 
     <!-- CW decoder output, drawn over the bottom of the waterfall (oldest history). -->
@@ -675,6 +694,15 @@
                 android:minWidth="0dp"
                 android:minHeight="36dp"
                 android:text="Clear" />
+            <ImageButton
+                style="@style/Widget.BelkaRx.IconButton"
+                android:id="@+id/wefaxInfoButton"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="4dp"
+                android:contentDescription="WEFAX stations and frequencies"
+                android:src="@drawable/ic_info"
+                android:tooltipText="Frequencies" />
         </LinearLayout>
 
         <LinearLayout
@@ -824,6 +852,129 @@
             android:layout_weight="1" />
     </LinearLayout>
 
+    <!-- HFDL decoder: status, the decoded messages, and the button that opens the live map. -->
+    <LinearLayout
+        android:id="@+id/hfdlPanel"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_decoder_sheet"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingTop="0dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="6dp"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@+id/decoderBar"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <!-- Drag up or down to make the text taller or shorter (remembered per orientation). -->
+        <View
+            android:id="@+id/hfdlResizeHandle"
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
+            android:layout_marginEnd="4dp"
+            android:background="@drawable/bg_sheet_handle"
+            android:contentDescription="Drag to resize the HFDL messages" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <View
+                android:id="@+id/hfdlStateIndicator"
+                android:layout_width="10dp"
+                android:layout_height="10dp"
+                android:background="@drawable/bg_cw_key_indicator" />
+
+            <TextView
+                android:id="@+id/hfdlStatusText"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="2"
+                android:text="Waiting for HFDL bursts"
+                android:textColor="#B3FFFFFF"
+                android:textSize="12sp" />
+
+            <Button
+                style="@style/Widget.BelkaRx.ModeButton.Tonal"
+                android:id="@+id/hfdlMapButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:minWidth="0dp"
+                android:minHeight="36dp"
+                android:text="Map" />
+            <ImageButton
+                style="@style/Widget.BelkaRx.IconButton"
+                android:id="@+id/hfdlInfoButton"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="4dp"
+                android:contentDescription="HFDL ground stations and frequencies"
+                android:src="@drawable/ic_info"
+                android:tooltipText="Frequencies" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <!-- Scrollable messages; height set from code. Follows the newest unless scrolled up. -->
+            <ScrollView
+                android:id="@+id/hfdlTextScroll"
+                android:layout_width="0dp"
+                android:layout_height="96dp"
+                android:layout_weight="1"
+                android:fadeScrollbars="true"
+                android:overScrollMode="never"
+                android:scrollbars="vertical">
+
+                <TextView
+                    android:id="@+id/hfdlText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:textColor="@android:color/white"
+                    android:textSize="12sp" />
+            </ScrollView>
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:orientation="vertical">
+
+                <Button
+                    style="@style/Widget.BelkaRx.ModeButton"
+                    android:id="@+id/hfdlClearButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minWidth="0dp"
+                    android:minHeight="36dp"
+                    android:text="Clear" />
+
+                <Button
+                    style="@style/Widget.BelkaRx.ModeButton.Tonal"
+                    android:id="@+id/hfdlSaveButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:minWidth="0dp"
+                    android:minHeight="36dp"
+                    android:text="Save" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
     <!-- Views to be moved dynamically -->
     <LinearLayout
         android:id="@+id/spinnerContainer"
@@ -904,5 +1055,94 @@
             android:value="100"
             android:stepSize="1" />
     </LinearLayout>
+
+    <!-- HFDL live map: covers the whole screen while open (Close or Back returns). -->
+    <FrameLayout
+        android:id="@+id/hfdlMapOverlay"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#FF0E1A26"
+        android:clickable="true"
+        android:elevation="24dp"
+        android:focusable="true"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent">
+
+        <hu.ha8mz.belkarx.HfdlMapView
+            android:id="@+id/hfdlMap"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:contentDescription="Map of the aircraft heard on HFDL" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top"
+            android:background="#D90E151C"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="14dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="6dp">
+
+            <TextView
+                android:id="@+id/hfdlMapTitle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="2"
+                android:text="HFDL map"
+                android:textColor="@android:color/white"
+                android:textSize="14sp" />
+
+            <Button
+                style="@style/Widget.BelkaRx.ModeButton"
+                android:id="@+id/hfdlMapFitButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:minHeight="36dp"
+                android:text="Fit" />
+
+            <Button
+                style="@style/Widget.BelkaRx.ModeButton"
+                android:id="@+id/hfdlMapClearButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:minWidth="0dp"
+                android:minHeight="36dp"
+                android:text="Clear" />
+
+            <Button
+                style="@style/Widget.BelkaRx.ModeButton.Tonal"
+                android:id="@+id/hfdlMapCloseButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:minWidth="0dp"
+                android:minHeight="36dp"
+                android:text="Close" />
+        </LinearLayout>
+
+        <!-- The selected aircraft (tap one on the map). -->
+        <TextView
+            android:id="@+id/hfdlMapInfo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom"
+            android:layout_margin="12dp"
+            android:background="@drawable/bg_map_card"
+            android:fontFamily="monospace"
+            android:padding="12dp"
+            android:textColor="@android:color/white"
+            android:textSize="13sp"
+            android:visibility="gone" />
+    </FrameLayout>
 
 </androidx.constraintlayout.widget.ConstraintLayout>

@@ -104,6 +104,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     // Until then a redraw comes from a settings change (not a new image): keep zoom and scroll.
     private var wefaxKeepViewUntilMs = 0L
     private var wefaxRowBuffer = ByteArray(0)
+    private lateinit var hfdlOutput: DecoderText
+    private val hfdlStatus = FloatArray(7)
+    /** Aircraft and ground stations heard on HFDL, shown on the map (kept while the app runs). */
+    private val hfdlTraffic = HfdlTraffic()
+    private var hfdlMapVersion = -1
+    private var hfdlMapRedrawMs = 0L
+    private val hfdlMapBackCallback = object : androidx.activity.OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = showHfdlMap(false)
+    }
     private var colorScaleIndex = 0
     private val colorScaleSwatches = mutableListOf<View>()
     private val cwPollHandler = Handler(Looper.getMainLooper())
@@ -122,6 +131,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val wefaxPollRunnable = object : Runnable {
         override fun run() {
             pollWefaxDecoder()
+            cwPollHandler.postDelayed(this, CW_POLL_INTERVAL_MS)
+        }
+    }
+    private val hfdlPollRunnable = object : Runnable {
+        override fun run() {
+            pollHfdlDecoder()
             cwPollHandler.postDelayed(this, CW_POLL_INTERVAL_MS)
         }
     }
@@ -206,6 +221,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         cwPollHandler.removeCallbacks(cwPollRunnable)
         cwPollHandler.removeCallbacks(rttyPollRunnable)
         cwPollHandler.removeCallbacks(wefaxPollRunnable)
+        cwPollHandler.removeCallbacks(hfdlPollRunnable)
         stopVsyncRenderLoop()
         renderHandler?.post { releaseRenderer() }
         renderThread?.quitSafely()
@@ -231,6 +247,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 Locale.US, "Settings: %s Bd, %d Hz shift%s\n",
                 RTTY_BAUD_LABELS[rttyBaudIndex], RTTY_SHIFTS[rttyShiftIndex],
                 if (binding.rttyInvertToggle.isChecked) ", inverted" else "",
+            )
+        }
+        // The decoder stamps every message with the UTC time itself.
+        hfdlOutput = DecoderText("HFDL", binding.hfdlText, binding.hfdlTextScroll, stampPauses = false) {
+            String.format(
+                Locale.US, "Frames: %d decoded, %d failed; aircraft: %d (%d with position); times in UTC\n",
+                hfdlStatus[0].toInt(), hfdlStatus[1].toInt(), hfdlTraffic.aircraft.size, hfdlTraffic.withPosition,
             )
         }
         
@@ -362,6 +385,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!isChecked && binding.wefaxToggle.isChecked) {
                 binding.wefaxToggle.isChecked = false
             }
+            if (!isChecked && binding.hfdlToggle.isChecked) {
+                binding.hfdlToggle.isChecked = false
+            }
             saveSettings()
             Log.d("BelkaRx", "Marker checkbox changed: $isChecked")
         }
@@ -384,9 +410,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Log.d("BelkaRx", "WEFAX decoder changed: $isChecked")
         }
 
+        binding.hfdlToggle.setOnCheckedChangeListener { _, isChecked ->
+            applyHfdlEnabled(isChecked)
+            saveSettings()
+            Log.d("BelkaRx", "HFDL decoder changed: $isChecked")
+        }
+
         // The panels sit on the waterfall: touches on their background must not reach it (and
         // move the marker). Their own controls still get the touches first.
-        for (panel in listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel)) {
+        for (panel in listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel, binding.hfdlPanel)) {
             panel.setOnTouchListener { view, event ->
                 if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
                 true
@@ -395,6 +427,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.cwPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
         binding.rttyPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
         binding.wefaxPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
+        binding.hfdlPanel.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateOverlayInset() }
         setupResizeHandles()
         // The waterfall's height (controls shown or hidden, rotation) caps the WEFAX panel.
         binding.waterfallSurface.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
@@ -427,6 +460,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         setupRttyControls()
         setupWefaxControls()
+        setupHfdlControls()
 
         // AM / USB / LSB in the bottom bar: one is always selected (tapping it again keeps it).
         demodItems().forEachIndexed { index, item ->
@@ -470,6 +504,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         applyCwEnabled(binding.cwToggle.isChecked)
         applyRttyEnabled(binding.rttyToggle.isChecked)
         applyWefaxEnabled(binding.wefaxToggle.isChecked)
+        applyHfdlEnabled(binding.hfdlToggle.isChecked)
         Log.d("BelkaRx", "Initial UI setup: Swap I/Q=${binding.swapIQToggle.isChecked}")
 
 
@@ -488,7 +523,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun decoderOn() =
-        binding.cwToggle.isChecked || binding.rttyToggle.isChecked || binding.wefaxToggle.isChecked
+        binding.cwToggle.isChecked || binding.rttyToggle.isChecked || binding.wefaxToggle.isChecked ||
+            binding.hfdlToggle.isChecked
 
     /** The decoders listen at the marker: while one is on, the Marker button cannot turn it off. */
     private fun updateMarkerToggleEnabled() {
@@ -497,14 +533,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     /** The waterfall overlay keeps the marker above the visible decoder strip. */
     private fun updateOverlayInset() {
-        val panel = listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel)
+        val panel = listOf(binding.cwPanel, binding.rttyPanel, binding.wefaxPanel, binding.hfdlPanel)
             .firstOrNull { it.visibility == View.VISIBLE }
         setOverlayBottomInset(panel?.height ?: 0)  // a panel just shown updates again after layout
     }
 
     /** One decoder at a time: they share the marker and the strip at the bottom. */
     private fun turnOffOtherDecoders(keep: ToggleButton) {
-        for (toggle in listOf(binding.cwToggle, binding.rttyToggle, binding.wefaxToggle)) {
+        for (toggle in listOf(binding.cwToggle, binding.rttyToggle, binding.wefaxToggle, binding.hfdlToggle)) {
             if (toggle !== keep && toggle.isChecked) toggle.isChecked = false
         }
     }
@@ -641,6 +677,161 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun applyHfdlEnabled(enabled: Boolean) {
+        if (enabled) turnOffOtherDecoders(binding.hfdlToggle)
+        // The decoder is centered on the marker, so turning HFDL on also turns the marker on.
+        if (enabled && !binding.markerToggle.isChecked) {
+            binding.markerToggle.isChecked = true
+        }
+        setHfdlEnabled(enabled)
+        updateMarkerToggleEnabled()
+        binding.hfdlPanel.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled) binding.hfdlPanel.post { applyTextStripHeights() }
+        if (!enabled) showHfdlMap(false)
+        updateOverlayInset()
+        cwPollHandler.removeCallbacks(hfdlPollRunnable)
+        if (enabled) {
+            cwPollHandler.post(hfdlPollRunnable)
+        } else {
+            setIndicatorColor(binding.hfdlStateIndicator, CW_COLOR_IDLE)
+        }
+    }
+
+    /** Clear, Save, the map and its buttons. */
+    private fun setupHfdlControls() {
+        hfdlTraffic.loadStations(hfdlGroundStations())
+        binding.hfdlMap.traffic = hfdlTraffic
+        binding.hfdlMap.onSelectionChanged = { showHfdlAircraft(it) }
+        binding.hfdlClearButton.setOnClickListener {
+            hfdlPollText()  // drop anything not shown yet
+            hfdlOutput.clear()
+        }
+        binding.hfdlSaveButton.setOnClickListener { saveLog(hfdlOutput) }
+        binding.hfdlMapButton.setOnClickListener { showHfdlMap(true) }
+        binding.hfdlInfoButton.setOnClickListener { showFrequencyInfo("HFDL frequencies", HFDL_FREQUENCY_INFO) }
+        binding.hfdlMapCloseButton.setOnClickListener { showHfdlMap(false) }
+        binding.hfdlMapFitButton.setOnClickListener { binding.hfdlMap.fitAll() }
+        binding.hfdlMapClearButton.setOnClickListener {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Clear the map?")
+                .setMessage("Every aircraft heard so far is forgotten.")
+                .setPositiveButton("Clear") { _, _ ->
+                    hfdlTraffic.clear()
+                    hfdlClearAircraft()
+                    binding.hfdlMap.select(null)
+                    updateHfdlMap(force = true)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        onBackPressedDispatcher.addCallback(this, hfdlMapBackCallback)
+    }
+
+    private fun showHfdlMap(show: Boolean) {
+        val overlay = binding.hfdlMapOverlay
+        if (show == (overlay.visibility == View.VISIBLE)) return
+        overlay.visibility = if (show) View.VISIBLE else View.GONE
+        hfdlMapBackCallback.isEnabled = show
+        if (show) {
+            updateHfdlMap(force = true)
+            binding.hfdlMap.fitAll()
+        }
+    }
+
+    /** Title counts, the selected aircraft's card, and a redraw when the traffic changed. */
+    private fun updateHfdlMap(force: Boolean = false) {
+        if (binding.hfdlMapOverlay.visibility != View.VISIBLE) return
+        val now = System.currentTimeMillis()
+        if (!force && hfdlTraffic.version == hfdlMapVersion && now - hfdlMapRedrawMs < HFDL_MAP_REFRESH_MS) return
+        hfdlMapVersion = hfdlTraffic.version
+        hfdlMapRedrawMs = now
+        val heard = hfdlTraffic.stations.values.count {
+            it.heardMs > 0 && now - it.heardMs < HfdlMapView.STATION_HEARD_MS
+        }
+        setTextIfChanged(
+            binding.hfdlMapTitle,
+            "HFDL · ${hfdlTraffic.withPosition} on map, ${hfdlTraffic.aircraft.size} heard · " +
+                "$heard ground station" + (if (heard == 1) "" else "s") + " active",
+        )
+        val selected = binding.hfdlMap.selectedKey?.let { hfdlTraffic.aircraft[it] }
+        if (binding.hfdlMap.selectedKey != null && selected == null) binding.hfdlMap.select(null)
+        showHfdlAircraft(selected)
+        binding.hfdlMap.invalidate()
+    }
+
+    private fun showHfdlAircraft(ac: HfdlTraffic.Aircraft?) {
+        val info = binding.hfdlMapInfo
+        if (ac == null) {
+            info.visibility = View.GONE
+            return
+        }
+        val now = System.currentTimeMillis()
+        val utc = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+        fun ago(ms: Long): String {
+            val minutes = (now - ms) / 60_000
+            return if (minutes < 1) "just now" else if (minutes < 120) "$minutes min ago" else "${minutes / 60} h ago"
+        }
+        val text = buildString {
+            append(ac.flight.ifEmpty { "Flight ?" })
+            if (ac.reg.isNotEmpty()) append(" · ").append(ac.reg)
+            if (ac.icao.isNotEmpty()) append(" · ICAO ").append(ac.icao)
+            ac.lastPosition?.let { p ->
+                append('\n').append(
+                    String.format(
+                        Locale.US, "%.3f%c %.3f%c · %s UTC (%s) · %s",
+                        kotlin.math.abs(p.lat), if (p.lat >= 0) 'N' else 'S',
+                        kotlin.math.abs(p.lon), if (p.lon >= 0) 'E' else 'W',
+                        utc.format(Date(p.timeMs)), ago(p.timeMs), p.source,
+                    ),
+                )
+                ac.heading()?.let { append(String.format(Locale.US, " · course %03.0f°", (it + 360f) % 360f)) }
+            }
+            append('\n').append("${ac.track.size} positions, ${ac.messages} messages, last heard ${ago(ac.lastSeenMs)}")
+            hfdlTraffic.stations[ac.gsId]?.let { append(" via ").append(it.shortName) }
+        }
+        setTextIfChanged(info, text)
+        info.visibility = View.VISIBLE
+    }
+
+    private fun pollHfdlDecoder() {
+        val text = hfdlPollText()
+        if (text.isNotEmpty()) hfdlOutput.append(text)
+        val events = hfdlPollEvents()
+        if (events.isNotEmpty()) hfdlTraffic.apply(events, System.currentTimeMillis())
+        updateHfdlMap()
+
+        val previousOk = hfdlStatus[0]
+        val previousBad = hfdlStatus[1]
+        hfdlGetStatus(hfdlStatus)
+        val now = System.currentTimeMillis()
+        if (hfdlStatus[0] > previousOk) hfdlLastResult = HFDL_COLOR_DECODED to now
+        if (hfdlStatus[1] > previousBad) hfdlLastResult = HFDL_COLOR_FAILED to now
+        val ok = hfdlStatus[0].toInt()
+        val bad = hfdlStatus[1].toInt()
+        val status = buildString {
+            if (!isRecording.get()) append("Audio off · ")
+            append(String.format(Locale.US, "%d decoded, %d failed", ok, bad))
+            if (ok > 0) {
+                append(String.format(Locale.US, " · last %.0f bps, %.0f dB", hfdlStatus[2], hfdlStatus[3]))
+            }
+            if (hfdlStatus[5] > 0.5f) {
+                append(String.format(Locale.US, " · receiving (%+.0f Hz)", hfdlStatus[4]))
+            }
+            append(" · ${hfdlTraffic.withPosition}/${hfdlTraffic.aircraft.size} aircraft on map")
+        }
+        setTextIfChanged(binding.hfdlStatusText, status)
+        val (flashColor, flashMs) = hfdlLastResult
+        val color = when {
+            now - flashMs < HFDL_FLASH_MS -> flashColor
+            hfdlStatus[5] > 0.5f -> HFDL_COLOR_FRAME
+            else -> CW_COLOR_IDLE
+        }
+        setIndicatorColor(binding.hfdlStateIndicator, color)
+    }
+
+    /** Color and time of the last frame result, for the status dot. */
+    private var hfdlLastResult = CW_COLOR_IDLE to 0L
+
     /** LPM and IOC choices, slant, Auto, Invert, Start/Stop, Save, Clear and the image gestures. */
     private fun setupWefaxControls() {
         buildSegments(
@@ -689,6 +880,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
         binding.wefaxSaveButton.setOnClickListener { saveWefaxImage() }
+        binding.wefaxInfoButton.setOnClickListener { showFrequencyInfo("WEFAX stations", WEFAX_FREQUENCY_INFO) }
         binding.wefaxImage.onLineStartPicked = { line, fraction ->
             keepWefaxViewOnRedraw()
             wefaxSetLineStart(wefaxGeneration, line, fraction)
@@ -848,6 +1040,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             else -> CW_COLOR_IDLE
         }
         setIndicatorColor(binding.wefaxStateIndicator, color)
+    }
+
+    /** Stations and frequencies worth trying (the decoder panels' info button), in a fixed-width font. */
+    private fun showFrequencyInfo(title: String, text: String) {
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(text)
+            .setPositiveButton("OK", null)
+            .show()
+        dialog.findViewById<TextView>(android.R.id.message)?.apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+        }
     }
 
     /** Status dots: polled 10 times a second, and each new tint redraws the whole panel. */
@@ -1106,6 +1311,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val mode: String,
         private val view: TextView,
         private val scroll: ScrollView,
+        private val stampPauses: Boolean = true,
         val details: () -> String,
     ) {
         val log = StringBuilder()
@@ -1129,7 +1335,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         fun append(text: String) {
             val now = System.currentTimeMillis()
-            if (log.isEmpty() || now - lastTextMs > DECODER_NEW_LINE_PAUSE_MS) {
+            if (stampPauses && (log.isEmpty() || now - lastTextMs > DECODER_NEW_LINE_PAUSE_MS)) {
                 if (log.isNotEmpty() && log.last() != '\n') log.append('\n')
                 log.append('[')
                     .append(SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(now)))
@@ -1353,7 +1559,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (child is ToggleButton) {
                 // The selection line sits on the edge next to the waterfall.
                 child.setBackgroundResource(if (landscape) R.drawable.bg_nav_item_side else R.drawable.bg_nav_item)
-                // Landscape rail: less padding, so six items fit beside a short waterfall.
+                // Landscape rail: less padding, so seven items fit beside a short waterfall.
                 val vertical = dp(if (landscape) 2 else 10)
                 child.setPadding(0, vertical, 0, vertical)
                 child.compoundDrawablePadding = dp(if (landscape) 1 else 4)
@@ -1367,7 +1573,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         set.clone(root)
         val parent = ConstraintSet.PARENT_ID
         val surface = binding.waterfallSurface.id
-        val panels = listOf(binding.cwPanel.id, binding.rttyPanel.id, binding.wefaxPanel.id)
+        val panels = listOf(binding.cwPanel.id, binding.rttyPanel.id, binding.wefaxPanel.id, binding.hfdlPanel.id)
         set.clear(bar.id)
         if (landscape) {
             set.constrainWidth(bar.id, dp(76))
@@ -1464,6 +1670,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun textStrips() = listOf(
         TextStrip(binding.cwResizeHandle, binding.cwPanel, binding.cwTextScroll, "cwTextHeightDp"),
         TextStrip(binding.rttyResizeHandle, binding.rttyPanel, binding.rttyTextScroll, "rttyTextHeightDp"),
+        TextStrip(binding.hfdlResizeHandle, binding.hfdlPanel, binding.hfdlTextScroll, "hfdlTextHeightDp"),
     )
 
     /**
@@ -1476,7 +1683,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val savedDp = prefs.getFloat(orientationKey(key), 0f)
             val lines = when {
                 landscape -> 2
-                scroll === binding.rttyTextScroll -> 6
+                scroll === binding.rttyTextScroll || scroll === binding.hfdlTextScroll -> 6
                 else -> 3
             }
             val height = if (savedDp > 0f) dp(savedDp.toInt()) else stripLineHeight(scroll) * lines
@@ -1943,6 +2150,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         editor.putBoolean("wefaxAuto", binding.wefaxAutoToggle.isChecked)
         editor.putFloat("wefaxSlant", binding.wefaxSlantSlider.value)
         editor.putFloat("wefaxShift", binding.wefaxShiftSlider.value)
+        editor.putBoolean("hfdl", binding.hfdlToggle.isChecked)
         editor.putInt("demodMode", demodModeIndex)
         editor.putBoolean("spectrumFilled", binding.spectrumFilledToggle.isChecked)
         editor.putBoolean("spectrumConstantColor", binding.spectrumConstantColorToggle.isChecked)
@@ -1972,6 +2180,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val wefaxAuto = prefs.getBoolean("wefaxAuto", true)
         val wefaxSlant = prefs.getFloat("wefaxSlant", 0f)
         val wefaxShift = prefs.getFloat("wefaxShift", 0f)
+        val hfdl = prefs.getBoolean("hfdl", false)
         val demodMode = prefs.getInt("demodMode", 0)
         val spectrumFilled = prefs.getBoolean("spectrumFilled", false)
         val spectrumConstantColor = prefs.getBoolean("spectrumConstantColor", false)
@@ -2002,6 +2211,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         )
         applyWefaxParams()
         binding.wefaxToggle.isChecked = wefax && marker && !cw && !rtty
+        binding.hfdlToggle.isChecked = hfdl && marker && !cw && !rtty && !wefax
         binding.cwScope.thresholdDb = prefs.getFloat("cwThresholdDb", CwScopeView.DEFAULT_THRESHOLD_DB)
         setCwThresholdDb(binding.cwScope.thresholdDb)
         binding.cwScope.autoMode = prefs.getBoolean("cwThresholdAuto", true)
@@ -2100,6 +2310,12 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun wefaxSetLineStart(generation: Int, line: Int, fraction: Float)
     private external fun wefaxGetStatus(out: IntArray)
     private external fun wefaxCopyRows(generation: Int, firstLine: Int, width: Int, out: ByteArray): Int
+    private external fun setHfdlEnabled(enabled: Boolean)
+    private external fun hfdlPollText(): String
+    private external fun hfdlPollEvents(): String
+    private external fun hfdlGetStatus(out: FloatArray)
+    private external fun hfdlGroundStations(): String
+    private external fun hfdlClearAircraft()
     private external fun setSurfaceSize(width: Int, height: Int)
     private external fun setSensitivity(value: Int)
     private external fun setContrast(value: Int)
@@ -2179,6 +2395,73 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val WEFAX_STATE_STOPPED = 3
         private const val WEFAX_COLOR_TONE = 0xFFFFB300.toInt()
         private const val WEFAX_COLOR_STOPPED = 0xFF4A90D9.toInt()
+        private const val HFDL_COLOR_FRAME = 0xFF4FC3F7.toInt()   // a frame is coming in
+        private const val HFDL_COLOR_DECODED = 0xFF4CE06A.toInt() // a frame decoded just now
+        private const val HFDL_COLOR_FAILED = 0xFFCF6679.toInt()  // a frame failed just now
+        private const val HFDL_FLASH_MS = 1500L
+
+        /** Ground stations heard well from Europe (kHz, HFDL system table version 52). */
+        private val HFDL_FREQUENCY_INFO = """
+            USB, dial on the listed frequency: the bursts are
+            1440 Hz higher. Put the marker on their middle.
+            Frequencies in kHz.
+
+            Shannon, Ireland
+              11384  10081  8942  8843
+              6532   5547   3455  2998
+            Reykjavik, Iceland
+              17985  15025  11184  8977
+              6712   5720   3900
+            Canarias, Spain
+              21955  17928  13303  11348
+              8948   6529
+            Al Muharraq, Bahrain
+              21982  17967  13312  10030
+              8885   6646   5544   2986
+            Krasnoyarsk, Russia
+              21990  17912  13321  10087
+              8886   6596   5622
+            Riverhead, New York
+              21931  17919  13276  11387
+              8912   6661   5652
+            Johannesburg, South Africa
+              21949  17922  13321  11321
+              8834   5529   4681   3016
+
+            Daytime: 8-18 MHz; at night: 3-6.6 MHz.
+            Not every listed frequency is on the air at
+            once. Each active one carries a squitter from
+            its station every 32 s: a quick check.
+        """.trimIndent()
+
+        /** Weather fax stations heard well from Europe (kHz). */
+        private val WEFAX_FREQUENCY_INFO = """
+            USB, dial 1.9 kHz below the listed frequency
+            (the signal center is then at 1900 Hz).
+            Put the marker on the center of the signal.
+            Most stations: 120 LPM, IOC 576.
+
+            DWD Hamburg-Pinneberg, Germany
+              3855 (DDH3)  7880 (DDK3)
+              13882.5 (DDK6)
+              around the clock, best start in Europe
+            Athens, Greece (SVJ4)
+              4481  8105
+              mainly mornings, about 08:45-10:45 UTC
+            Northwood, UK (GYA)
+              2618.5 (night)  4610  8040
+              11086.5 (day)
+              reported off the air lately
+
+            Farther away, at good conditions:
+            Boston, USA (NMF)
+              4235  6340.5  9110  12750
+
+            Schedules change: check the station's
+            current program (e.g. on the DWD website).
+        """.trimIndent()
+        /** The map redraws at least this often, so old positions fade. */
+        private const val HFDL_MAP_REFRESH_MS = 30_000L
 
         init {
             System.loadLibrary("belkarx")

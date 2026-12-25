@@ -22,6 +22,7 @@ Signal processing (FFT, CW and RTTY decoding) runs in native C++ code. The water
 * **Waterfall colors:** pick a color scale from the gradient swatches: Classic Rainbow, Light Blue, Grayscale, Cool-Hot, Green Phosphor or LCD. Long-press a swatch to see its name.
 * **CW (Morse) decoder:** decodes Morse at the marker frequency. It shows the text, the speed (WPM) and a signal level graph at the bottom of the waterfall, and the text can be saved to a file. See [CW Decoder](#cw-decoder) below.
 * **RTTY decoder:** decodes radioteletype (Baudot / ITA2), such as the DWD weather broadcasts and amateur RTTY, with a crossed-ellipse tuning scope. See [RTTY Decoder](#rtty-decoder) below.
+* **HFDL decoder with a live map:** decodes the HF data link of airliners (ARINC 753): position reports, ACARS messages and ground station squitters, and shows the aircraft on a world map. See [HFDL Decoder](#hfdl-decoder) below.
 * **More room for the waterfall:** the **▲** button hides the controls, and **▼** shows them again.
 * **Portrait and landscape:** in landscape, the sliders move to the top bar.
 
@@ -132,10 +133,40 @@ The RTTY mode, baud rate, shift and Invert are remembered between sessions.
 * Mistuning by 10 Hz costs little; beyond about 20 Hz the errors grow quickly. There is no automatic frequency tracking, so drag the marker again if the signal drifts.
 * Letters/figures shifts are followed even while the squelch is closed. Unshift-on-space is off, which suits utility stations: a lost FIGS or LTRS can garble numbers until the next shift character.
 
+## HFDL Decoder
+
+HFDL (High Frequency Data Link) carries data between airliners and 16 ground stations around the world (Shannon, Reykjavik, Canarias, Bahrain, Krasnoyarsk, ...) on frequencies between 3 and 22 MHz, for example 8942, 8843, 6532, 5547, 11384 and 10081 kHz from Shannon. Bursts are 1.8 or 4.2 seconds of PSK at 1800 symbols per second, about 2.4 kHz wide, 1440 Hz above the listed frequency in USB.
+
+The decoder works on the I/Q signal:
+
+1. The marker frequency is mixed to 0 Hz and resampled to 7200 Hz (4 samples per symbol) with a ±1.65 kHz channel filter.
+2. The preamble is found by correlating with its two known 127-symbol sequences. The search uses the phase change from symbol to symbol, so it also works when the marker is off by a few hundred hertz, and it measures that offset.
+3. The burst is demodulated from memory: timing and frequency are refined on the preamble, an adaptive equalizer and a phase loop are trained on the known symbols (the preamble and the 15-symbol training sequence after every 30 data symbols), which also handles the multipath echoes of HF propagation.
+4. The data (BPSK, 4-PSK or 8-PSK: 300 to 1800 bit/s) is descrambled, deinterleaved and decoded with a soft-decision Viterbi decoder, and the frames are checked with their CRC.
+5. The messages are decoded: squitters, logons, performance and frequency data with the aircraft position, ACARS (registration, flight, label, text) and ADS-C position reports.
+
+### Using it
+
+1. Tune the radio near an HFDL frequency (USB dial on the listed frequency puts the bursts at 1440 Hz audio; with I/Q they simply appear 1440 Hz above it on the waterfall).
+2. Tap **HFDL**. The marker turns on with it; drag it to the middle of the bursts. A blue band shows the 2.5 kHz channel. The decoder corrects up to about ±200 Hz of mistuning itself.
+3. The messages appear in the strip, each with the UTC time and the bit rate and SNR of its frame. The dot flashes green for a decoded frame and red for a failed one; it is blue while a frame is coming in. The status line counts the frames and the aircraft.
+4. **Map** opens the live map: aircraft with a known position (yellow: reported in the last 20 minutes, gray: older), their tracks, and the ground stations (green: heard in the last 15 minutes). Pinch or double-tap to zoom, drag to move, tap an aircraft for its flight, registration, ICAO address, last position and source. **Fit** zooms to the traffic; **Close** or Back returns. The map works offline (Natural Earth outlines, in the app).
+
+The **(i)** button lists the ground stations heard well from Europe (Shannon, Reykjavik, Canarias, Bahrain, Krasnoyarsk, ...) with their frequencies.
+
+The aircraft stay on the map while the app runs; **Clear** on the map forgets them. **Save** writes the messages to a text file.
+
+### Tips and limits
+
+* Ground stations send a squitter every 32 seconds on each of their frequencies: a good test that the setup works, even when no aircraft is talking.
+* Aircraft report their position every few minutes at most, and only some messages carry one (performance data, frequency data, ADS-C); other aircraft appear in the list (status line) without a position until they send one. Positions are as reported, not live tracking.
+* On the test recordings, frames decode down to about 1 dB SNR (as estimated from the training symbols). A frame that fails its CRC is demodulated again with slightly different timing and loop settings, and then once more with its own decoded data, encoded again, as the reference; the CRC shows which attempt is right. Five minutes of pure noise gave no false frame.
+* `tools/hfdlbench` contains a test bench: it decodes a recording (`ffmpeg -i rec.mp3 -ac 1 -ar 48000 -f f32le rec.f32`) and prints the messages; `HFDL_NOISE=<rms>` adds noise. `run_on_phone.sh` runs it on the phone over adb.
+
 ## Technical Background
 
 * Built with Android Studio, in Kotlin.
-* Native Processing (C/C++): FFT (Fast Fourier Transform) calculations and the CW and RTTY decoders.
+* Native Processing (C/C++): FFT (Fast Fourier Transform) calculations and the CW, RTTY, WEFAX and HFDL decoders.
 * Rendering: the waterfall is drawn with OpenGL ES 3 on a dedicated render thread, scrolling smoothly at the display refresh rate.
 * Audio capture: Android AudioRecord with the UNPROCESSED source, stereo 16-bit, at 48 kHz: the Belka's I/Q bandwidth, and the native rate of common USB sound cards (a higher rate would only be resampled by Android). If the phone has no unprocessed input, a message says so, because Android's automatic gain control may then alter the signal.
 * Minimum Android version: 9 (API 28).

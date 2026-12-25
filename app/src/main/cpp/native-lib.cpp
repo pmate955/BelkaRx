@@ -23,6 +23,7 @@
 #include "CwDecoder.h"
 #include "RttyDecoder.h"
 #include "WefaxDecoder.h"
+#include "HfdlDecoder.h"
 
 #define LOG_TAG "BelkaRx-Native"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -49,6 +50,7 @@ float rttyBaud = 50.0f;
 float rttyShiftHz = 450.0f;
 bool rttyInvert = false;
 bool wefaxDecoderEnabled = false; // WEFAX image decoder centered on the adjustable marker frequency
+bool hfdlDecoderEnabled = false;  // HFDL (aircraft HF data link) decoder centered on the marker
 int overlayBottomInset = 0;      // pixels at the bottom covered by the decoder strip
 double adjustableMarkerFrequencyHz = 0.0;
 int demodMode = 0;  // 0=AM, 1=USB, 2=LSB
@@ -101,6 +103,8 @@ static CwDecoder g_cwDecoder;
 static RttyDecoder g_rttyDecoder;
 // WEFAX decoder: fed on the audio thread; the image is polled from the UI thread.
 static WefaxDecoder g_wefaxDecoder;
+// HFDL decoder: fed on the audio thread; text, map events and status polled from the UI thread.
+static HfdlDecoder g_hfdlDecoder;
 
 // Smoothed power per FFT bin (natural FFT order), used to snap the marker onto a nearby signal.
 static std::mutex g_snapMutex;
@@ -134,6 +138,7 @@ struct RenderConfigSnapshot {
     float rttyShiftHz;
     bool rttyInvert;
     bool wefaxEnabled;
+    bool hfdlEnabled;
 };
 
 int getWaterfallRows(int height) {
@@ -223,7 +228,8 @@ RenderConfigSnapshot snapshotRenderConfigLocked() {
         rttyBaud,
         rttyShiftHz,
         rttyInvert,
-        wefaxDecoderEnabled};
+        wefaxDecoderEnabled,
+        hfdlDecoderEnabled};
 }
 
 bool sameRenderConfig(const RenderConfigSnapshot& a, const RenderConfigSnapshot& b) {
@@ -902,6 +908,15 @@ Java_hu_ha8mz_belkarx_MainActivity_processAudioData(JNIEnv* env, jobject, jshort
     }
     wefaxWasRunning = wefaxRunning;
 
+    thread_local bool hfdlWasRunning = false;
+    bool hfdlRunning = config.hfdlEnabled && config.adjustableMarkerEnabled;
+    if (hfdlRunning) {
+        g_hfdlDecoder.configure(config.sampleRate, config.adjustableMarkerFrequencyHz);
+        if (!hfdlWasRunning) g_hfdlDecoder.reset();
+        g_hfdlDecoder.process(&real[fftSize - hop], &imag[fftSize - hop], hop);
+    }
+    hfdlWasRunning = hfdlRunning;
+
     auto fftStart = Clock::now();
     fft(real, imag);
     fftNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - fftStart).count();
@@ -1089,7 +1104,8 @@ bool sameOverlayConfig(const RenderConfigSnapshot& a, const RenderConfigSnapshot
            a.adjustableMarkerFrequencyHz == b.adjustableMarkerFrequencyHz &&
            a.showSpectrum == b.showSpectrum && a.cwEnabled == b.cwEnabled && a.bottomInset == b.bottomInset &&
            a.rttyEnabled == b.rttyEnabled && a.rttyBaud == b.rttyBaud && a.rttyShiftHz == b.rttyShiftHz &&
-           a.rttyInvert == b.rttyInvert && a.wefaxEnabled == b.wefaxEnabled;
+           a.rttyInvert == b.rttyInvert && a.wefaxEnabled == b.wefaxEnabled &&
+           a.hfdlEnabled == b.hfdlEnabled;
 }
 
 // Draws the frequency scale, the demod marker and the adjustable marker into `dest`.
@@ -1140,6 +1156,13 @@ void drawOverlayMarks(uint32_t* dest, int width, int height, const RenderConfigS
             drawBand(center, deviation, 0x28FFFFFFu);
             drawBand(center - deviation, 0.0, 0xC00090FFu);
             drawBand(center + deviation, 0.0, 0xC0FFFFFFu);
+        } else if (config.hfdlEnabled) {
+            // HFDL: the ~2.5 kHz wide PSK burst centered on the marker (sky blue, with edges).
+            double center = config.adjustableMarkerFrequencyHz;
+            double half = HfdlDecoder::kHalfBandwidthHz;
+            drawBand(center, half, 0x30FFB040u);
+            drawBand(center - half, 0.0, 0xA0FFB040u);
+            drawBand(center + half, 0.0, 0xA0FFB040u);
         }
     }
     if (config.adjustableMarkerEnabled) {
@@ -1437,6 +1460,68 @@ Java_hu_ha8mz_belkarx_MainActivity_wefaxCopyRows(JNIEnv* env, jobject, jint gene
         env->SetByteArrayRegion(out, 0, count * width, reinterpret_cast<const jbyte*>(buffer.data()));
     }
     return count;
+}
+
+// ============================================================================
+// HFDL decoder controls (UI thread)
+// ============================================================================
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_setHfdlEnabled(JNIEnv*, jobject, jboolean enabled) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    hfdlDecoderEnabled = (enabled == JNI_TRUE);
+    // As with CW: with zoom already on, the zoom window is centered on the marker.
+    if (hfdlDecoderEnabled && zoomEnabled && adjustableMarkerEnabled && !zoomCenteredFromTouch) {
+        zoomCenteredFromTouch = true;
+        zoomCenterFrequencyHz = adjustableMarkerFrequencyHz;
+    }
+    LOGI("setHfdlEnabled: %s", hfdlDecoderEnabled ? "true" : "false");
+}
+
+// Decoded messages since the previous call (lines ending in a new line).
+extern "C" JNIEXPORT jstring JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_hfdlPollText(JNIEnv* env, jobject) {
+    std::string text = g_hfdlDecoder.takeText();
+    return env->NewStringUTF(text.c_str());
+}
+
+// Map events since the previous call (see HfdlProtocol.h for the format).
+extern "C" JNIEXPORT jstring JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_hfdlPollEvents(JNIEnv* env, jobject) {
+    std::string events = g_hfdlDecoder.takeEvents();
+    return env->NewStringUTF(events.c_str());
+}
+
+// Fills out[0..6] with: good frames, bad frames, bit rate and SNR (dB) of the last good frame,
+// frequency offset of the last preamble (Hz), frame being received (0/1), channel level (dBFS).
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_hfdlGetStatus(JNIEnv* env, jobject, jfloatArray out) {
+    if (out == nullptr || env->GetArrayLength(out) < 7) return;
+    HfdlStatus s = g_hfdlDecoder.status();
+    jfloat values[7] = {static_cast<jfloat>(s.framesOk), static_cast<jfloat>(s.framesBad),
+                        static_cast<jfloat>(s.bitRate), s.snrDb, s.freqErrHz, s.inFrame ? 1.0f : 0.0f,
+                        s.levelDb};
+    env->SetFloatArrayRegion(out, 0, 7, values);
+}
+
+// HFDL ground stations, one per line: id, name, latitude, longitude (tab separated).
+extern "C" JNIEXPORT jstring JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_hfdlGroundStations(JNIEnv* env, jobject) {
+    int count = 0;
+    const HfdlGroundStation* stations = HfdlProtocol::groundStations(count);
+    std::string out;
+    char line[160];
+    for (int i = 0; i < count; i++) {
+        snprintf(line, sizeof(line), "%d\t%s\t%.6f\t%.6f\n", stations[i].id, stations[i].name, stations[i].lat,
+                 stations[i].lon);
+        out += line;
+    }
+    return env->NewStringUTF(out.c_str());
+}
+
+// Forgets which aircraft ID belongs to which ICAO address (with the map's Clear).
+extern "C" JNIEXPORT void JNICALL
+Java_hu_ha8mz_belkarx_MainActivity_hfdlClearAircraft(JNIEnv*, jobject) {
+    g_hfdlDecoder.clearAircraft();
 }
 
 extern "C" JNIEXPORT void JNICALL

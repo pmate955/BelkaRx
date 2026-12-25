@@ -7,9 +7,13 @@
 - `DspHelpers.h/.cpp`: Shared DSP utilities for IQ unpacking, span selection, and per-pixel magnitude generation.
 - `RenderHelpers.h/.cpp`: Shared frame rasterization for spectrum and waterfall blit paths.
 - `DspBlocks.h/.cpp`: FIR decimator and oscillator shared by the decoders.
-- `CwDecoder`, `RttyDecoder`, `WefaxDecoder`: decoders fed with the newest hop of I/Q at the marker frequency.
+- `CwDecoder`, `RttyDecoder`, `WefaxDecoder`, `HfdlDecoder`: decoders fed with the newest hop of I/Q at the marker frequency.
   The WEFAX decoder keeps the demodulated samples of the whole transmission, so LPM, IOC, slant, invert and the
   line start can be changed afterwards (the image is rendered again).
+- `HfdlDecoder` (preamble search, equalizer, deinterleaver, Viterbi) and `HfdlProtocol` (CRC, SPDU / MPDU / LPDU /
+  HFNPDU, ACARS, ADS-C, ground station table). Text and map events are polled by the UI; the map events are
+  documented in `HfdlProtocol.h`. Bench: `tools/hfdlbench`. Map data: `assets/world_map.bin`, made by
+  `tools/mapdata/make_world_map.py` from Natural Earth (public domain).
 
 ## Runtime flow
 1. Kotlin feeds IQ audio blocks into `processAudioData(...)`.

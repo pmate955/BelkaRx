@@ -12,6 +12,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
     MorseViterbi.cpp
     RttyDecoder.cpp
     WefaxDecoder.cpp
+    HfdlDecoder.cpp
+    HfdlProtocol.cpp
     DspBlocks.cpp)
 
 target_link_libraries(${CMAKE_PROJECT_NAME}
